@@ -19,6 +19,7 @@ mod dns;
 mod doctor;
 mod env;
 mod globalcfg;
+mod heavy;
 mod model;
 mod mcp;
 mod mcpcfg;
