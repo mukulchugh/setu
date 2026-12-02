@@ -8,7 +8,7 @@
 use crate::db::Db;
 use crate::disk;
 use crate::model::{ProjectConfig, SetupStep, WorktreeCfg};
-use crate::{naming, presets, procinfo};
+use crate::{naming, paths, presets, procinfo};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -606,6 +606,67 @@ pub fn create(
         setup_log = Some(log);
     }
     Ok(NewOutcome { path: canon(&path), run, branch: branch.to_string(), base, warnings, setup, setup_log })
+}
+
+/// `[worktree] adopt`/`scratch` patterns: absolute (or `~/`), no `..` or empty segments, `*` and
+/// `?` only within a segment (never `**`), a literal first segment, and two literal segments before
+/// any bare `*` segment, so no pattern can sweep up a whole home, volume or temp folder.
+pub fn validate_path_pattern(p: &str) -> Result<()> {
+    let body = p.strip_prefix("~/").map(|r| r.to_string()).or_else(|| p.strip_prefix('/').map(|r| r.to_string())).ok_or_else(|| anyhow!("pattern {p:?} must be absolute or start with ~/"))?;
+    let segs: Vec<&str> = body.split('/').collect();
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        bail!("pattern {p:?} has an empty, '.' or '..' segment");
+    }
+    if segs.iter().any(|s| s.contains("**")) {
+        bail!("pattern {p:?}: '**' is not supported; use '*' within one segment");
+    }
+    let wild = |s: &str| s.contains(['*', '?']);
+    if segs.len() < 2 || wild(segs[0]) {
+        bail!("pattern {p:?} needs a literal first segment and at least two segments");
+    }
+    // A segment of nothing but wildcards (`*`) needs two literal segments before it: `/tmp/*` or
+    // `~/*/x` would take in far more than intended, `/tmp/check-*` names what it means.
+    for (i, s) in segs.iter().enumerate() {
+        if !s.is_empty() && s.chars().all(|c| c == '*' || c == '?') && segs[..i].iter().filter(|x| !wild(x)).count() < 2 {
+            bail!("pattern {p:?}: a bare wildcard segment needs two literal segments before it");
+        }
+    }
+    Ok(())
+}
+
+/// One segment against a pattern segment with `*` (any run) and `?` (one character).
+fn seg_match(pat: &[char], s: &[char]) -> bool {
+    match (pat.first(), s.first()) {
+        (None, None) => true,
+        (Some('*'), _) => seg_match(&pat[1..], s) || (!s.is_empty() && seg_match(pat, &s[1..])),
+        (Some('?'), Some(_)) => seg_match(&pat[1..], &s[1..]),
+        (Some(a), Some(b)) if a == b => seg_match(&pat[1..], &s[1..]),
+        _ => false,
+    }
+}
+
+/// Expand `~` and resolve the literal prefix (before the first wildcard) through links, so
+/// `/tmp/x-*` matches the `/private/tmp/x-1` that git and canonical paths report on macOS.
+fn expand_pattern(p: &str) -> PathBuf {
+    let full = paths::expand(p);
+    let comps: Vec<_> = full.components().collect();
+    let lit = comps.iter().take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?'])).count();
+    let prefix: PathBuf = comps[..lit].iter().collect();
+    let mut out = prefix.canonicalize().unwrap_or(prefix);
+    for c in &comps[lit..] {
+        out.push(c);
+    }
+    out
+}
+
+/// Does `path` match any of the patterns, segment by segment?
+pub fn path_matches(patterns: &[String], path: &Path) -> bool {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let got: Vec<Vec<char>> = path.components().map(|c| c.as_os_str().to_string_lossy().chars().collect()).collect();
+    patterns.iter().any(|p| {
+        let want: Vec<Vec<char>> = expand_pattern(p).components().map(|c| c.as_os_str().to_string_lossy().chars().collect()).collect();
+        want.len() == got.len() && want.iter().zip(&got).all(|(w, g)| seg_match(w, g))
+    })
 }
 
 /// Verify `path` is a worktree of the project's repo; returns its canonical path and run name.
@@ -1925,6 +1986,40 @@ pub(crate) mod tests {
         let again = new_wt(&f, "feat/r");
         assert_eq!(again.base, "origin/feat/r");
         assert!(again.path.join("a.txt").exists());
+    }
+
+    #[test]
+    fn adopt_and_scratch_patterns_are_validated_and_match_segment_by_segment() {
+        for ok in ["/tmp/merge-check-*", "~/Work/agents/*/task/*", "/private/tmp/x?"] {
+            validate_path_pattern(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in ["tmp/x", "/", "/*", "/tmp/*", "~/*/x", "/tmp//x", "/tmp/../x", "/a/b/**", "~"] {
+            assert!(validate_path_pattern(bad).is_err(), "{bad} should be refused");
+        }
+        let d = canon(&std::env::temp_dir()).join(format!("setu-pat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let w = d.join("checks/merge-check-ab12");
+        std::fs::create_dir_all(&w).unwrap();
+        let pat = |p: &str| vec![format!("{}/{p}", d.display())];
+        assert!(path_matches(&pat("checks/merge-check-*"), &w));
+        assert!(path_matches(&pat("*/merge-check-????"), &w));
+        assert!(!path_matches(&pat("checks/merge-*-x"), &w));
+        // Same number of segments only: a pattern for the parent does not match a child.
+        assert!(!path_matches(&pat("checks"), &w));
+        assert!(!path_matches(&pat("checks/merge-check-ab12/*"), &w));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tmp_pattern_matches_the_resolved_private_tmp_path() {
+        let w = std::path::PathBuf::from(format!("/tmp/setu-pat-{}", std::process::id()));
+        std::fs::create_dir_all(&w).unwrap();
+        let real = w.canonicalize().unwrap();
+        assert!(real.starts_with("/private/tmp"));
+        assert!(path_matches(&["/tmp/setu-pat-*".to_string()], &real));
+        assert!(path_matches(&["/private/tmp/setu-pat-*".to_string()], &w));
+        let _ = std::fs::remove_dir_all(&w);
     }
 
     #[test]
