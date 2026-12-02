@@ -17,6 +17,11 @@ pub struct Size {
 
 /// Walk `root` (no symlink following, single device, nested `.git` skipped) and total its files.
 pub fn measure(root: &Path) -> Size {
+    measure_except(root, &std::collections::BTreeSet::new())
+}
+
+/// `measure`, not descending into the directories in `skip` (absolute paths under `root`).
+pub fn measure_except(root: &Path, skip: &std::collections::BTreeSet<PathBuf>) -> Size {
     let mut size = Size::default();
     let root_md = match fs::symlink_metadata(root) {
         Ok(m) => m,
@@ -65,7 +70,7 @@ pub fn measure(root: &Path) -> Size {
                 continue; // its own size counts as 0; never descend
             }
             if ft.is_dir() {
-                if md.dev() != dev || ent.file_name() == ".git" {
+                if md.dev() != dev || ent.file_name() == ".git" || skip.contains(&path) {
                     continue;
                 }
                 stack.push(path);

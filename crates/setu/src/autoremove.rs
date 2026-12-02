@@ -30,6 +30,7 @@ use std::time::Duration;
 pub const ARCHIVE_KEEP_SECS: u64 = 30 * 86_400;
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_QUICK: Duration = Duration::from_secs(30);
+const GIT_FETCH: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------- policy
 
@@ -209,6 +210,9 @@ pub struct Deps<'a> {
     pub save: &'a dyn Fn(&AutoState) -> Result<()>,
     /// Decide and report only: no removals, no audit, no saves.
     pub dry_run: bool,
+    /// One fetch per repo per evaluation: every worktree of a project shares its repo's refs, so
+    /// fetching once serves them all (hundreds of worktrees used to mean hundreds of fetches).
+    pub fetches: std::cell::RefCell<BTreeMap<PathBuf, std::result::Result<(), String>>>,
 }
 
 /// Real `gh`, with the login PATH the daemon would give procs. Any failure is an `Err`.
@@ -382,7 +386,12 @@ pub fn evaluate(it: &Item, p: &Policy, d: &Deps) -> Verdict {
     if age < p.merged_after.min(p.idle_after) {
         return skip(format!("idle {} is below the thresholds", human_secs(age)), true);
     }
-    let facts = worktree::collect_facts(&it.worktree, FactCtx { is_main: false, claim: it.claim.clone(), running: it.running.clone(), force: false, skip_procs: false });
+    let fetched = d.fetches.borrow_mut().entry(it.repo.clone()).or_insert_with(|| git(&it.repo, &["fetch", "--all", "--prune", "--quiet"], GIT_FETCH).map(|_| ()).map_err(|e| e.to_string())).clone();
+    let mut facts = worktree::collect_facts_offline(&it.worktree, FactCtx { is_main: false, claim: it.claim.clone(), running: it.running.clone(), force: false, skip_procs: false });
+    facts.fetch = match fetched {
+        Ok(()) => worktree::Fact::Known(()),
+        Err(e) => worktree::Fact::Unknown(e),
+    };
     let fetch_ok = matches!(facts.fetch, worktree::Fact::Known(()));
     let mut reasons = worktree::guards(&facts);
     // The merge evidence is computed once. It may also account for commits that look unpushed
@@ -561,6 +570,161 @@ pub fn prune_archives(root: &Path, now: u64) -> Vec<PathBuf> {
     gone
 }
 
+// ---------------------------------------------------------------- approved removal
+
+/// A plan is applied within this long of being made, or not at all.
+pub const PLAN_KEEP_SECS: u64 = 86_400;
+const PLAN_META_KEY: &str = "autoremove_plan";
+
+/// One worktree a plan proposes to remove, pinned to what was evaluated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub run: String,
+    /// The HEAD the evaluation saw; a different HEAD at apply time keeps the worktree.
+    pub head: String,
+    /// Latest recorded start, stop or request time; any newer use keeps the worktree.
+    pub last_event: u64,
+    pub reason: String,
+}
+
+/// What `setu autoremove --plan` proposes and `setu autoremove --apply <id>` removes. Approval
+/// replaces the grace period and the daily cap: the user read this exact list and named its id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: String,
+    pub created: u64,
+    pub entries: Vec<PlanEntry>,
+}
+
+pub fn load_plan(db: &Db) -> Result<Option<Plan>> {
+    db.with(|c| {
+        let rows = c.query("SELECT value FROM meta WHERE key = ?1", params![PLAN_META_KEY], |r| Ok(r.get::<String>(0)?))?;
+        Ok(rows.first().and_then(|v| serde_json::from_str(v).ok()))
+    })
+}
+
+/// Replace the stored plan (`None` deletes it). Kept in `meta`, so no schema change.
+pub fn save_plan(db: &Db, plan: Option<&Plan>) -> Result<()> {
+    let value = plan.map(serde_json::to_string).transpose()?;
+    db.tx(|tx| {
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![PLAN_META_KEY])?;
+        if let Some(v) = value {
+            tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![PLAN_META_KEY, v])?;
+        }
+        Ok(())
+    })
+}
+
+/// Short id the user types back. Derived from the time and the exact entries.
+fn plan_id(now: u64, entries: &[PlanEntry]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    now.hash(&mut h);
+    for e in entries {
+        (&e.run, &e.head, e.last_event).hash(&mut h);
+    }
+    format!("{:06x}", h.finish() & 0xff_ffff)
+}
+
+fn head_of(wt: &Path) -> Option<String> {
+    git(wt, &["rev-parse", "HEAD"], GIT_QUICK).ok().map(|o| o.text().trim().to_string()).filter(|h| !h.is_empty())
+}
+
+/// Evaluate every item with the normal policy but no grace period, and propose the eligible ones.
+/// Read-only: `d.dry_run` must be true (no removals, no audit, no git config writes).
+pub fn make_plan(items: &[Item], p: &Policy, d: &Deps) -> (Plan, Vec<Decision>) {
+    debug_assert!(d.dry_run, "a plan never writes");
+    let mut entries = Vec::new();
+    let mut out = Vec::new();
+    for it in items {
+        match evaluate(it, p, d) {
+            Verdict::Eligible(reason) => match (head_of(&it.worktree), it.events.last()) {
+                (Some(head), Some(last_event)) => {
+                    out.push(dec(&it.key, "planned", reason.clone()));
+                    entries.push(PlanEntry { run: it.key.clone(), head, last_event, reason });
+                }
+                _ => out.push(dec(&it.key, "kept", "could not read its HEAD or last use")),
+            },
+            Verdict::Skip { reason, quiet } => {
+                if !quiet {
+                    out.push(dec(&it.key, "kept", reason));
+                }
+            }
+        }
+    }
+    (Plan { id: plan_id(d.now, &entries), created: d.now, entries }, out)
+}
+
+/// Remove exactly the plan's entries that are still eligible, unused since the plan and at the
+/// planned HEAD. Everything else is kept and reported. Each removal goes through `d.remove`
+/// (`worktree::rm`, which re-proves its guards). Ignores `enabled`, the grace period and the cap.
+pub fn apply_plan(plan: &Plan, items: &[Item], p: &Policy, d: &Deps) -> Vec<Decision> {
+    let mut out = Vec::new();
+    for e in &plan.entries {
+        let Some(it) = items.iter().find(|i| i.key == e.run) else {
+            out.push(dec(&e.run, "kept", "no longer a registered run"));
+            continue;
+        };
+        if it.events.last() != Some(e.last_event) {
+            out.push(dec(&e.run, "kept", "used since the plan was made"));
+            continue;
+        }
+        match evaluate(it, p, d) {
+            Verdict::Skip { reason, .. } => out.push(dec(&e.run, "kept", reason)),
+            Verdict::Eligible(reason) => {
+                if head_of(&it.worktree).as_deref() != Some(e.head.as_str()) {
+                    out.push(dec(&e.run, "kept", "its HEAD moved since the plan was made"));
+                    continue;
+                }
+                match (d.remove)(it) {
+                    Ok(()) => {
+                        (d.audit)("autoremove-approved-removed", &e.run, json!({ "reason": reason, "plan": plan.id }));
+                        out.push(dec(&e.run, "removed", reason));
+                    }
+                    Err(err) => {
+                        (d.audit)("autoremove-approved-failed", &e.run, json!({ "reason": reason, "plan": plan.id, "error": format!("{err:#}") }));
+                        out.push(dec(&e.run, "remove-failed", format!("{err:#}")));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Git worktrees of a project's repo that Setu has no run for (made with raw `git worktree add` or
+/// by another tool). Setu never removes these; `setu adopt <path>` brings one under management.
+pub fn unmanaged(cfgs: &[ProjectConfig], registered: &BTreeSet<PathBuf>) -> Vec<(String, PathBuf)> {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let known: BTreeSet<PathBuf> = registered.iter().map(|p| canon(p)).collect();
+    let mut out = Vec::new();
+    for cfg in cfgs {
+        let Ok(o) = git(&cfg.repo, &["worktree", "list", "--porcelain"], GIT_QUICK) else { continue };
+        for block in o.text().split("\n\n") {
+            let mut lines = block.lines();
+            let Some(path) = lines.next().and_then(|l| l.strip_prefix("worktree ")) else { continue };
+            if block.lines().any(|l| l == "bare") {
+                continue;
+            }
+            let path = PathBuf::from(path);
+            if !known.contains(&canon(&path)) && canon(&path) != canon(&worktree::main_dir(cfg)) {
+                out.push((cfg.project.clone(), path));
+            }
+        }
+    }
+    out
+}
+
+/// Write each project's `[worktree] exclude` paths into its repo's `info/exclude`. Idempotent and
+/// append-only; it applies the user's declared config, so evaluations see tool caches as ignored.
+pub fn sync_excludes(cfgs: &[ProjectConfig]) {
+    for cfg in cfgs {
+        if let Err(e) = worktree::ensure_excludes(&cfg.repo, &cfg.worktree.exclude) {
+            eprintln!("setu: {}: could not apply [worktree] exclude: {e:#}", cfg.project);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- visibility
 
 /// `{candidate_since, removes_after, reason}` for `ls`, or null. Only while auto-removal is on.
@@ -648,7 +812,7 @@ mod tests {
             worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: Some(&proof) }).map(|_| ())
         };
         let save = |_: &AutoState| -> Result<()> { Ok(()) };
-        let d = Deps { now, day: day.into(), gh, audit: &audit, remove: &remove, save: &save, dry_run: dry };
+        let d = Deps { now, day: day.into(), gh, audit: &audit, remove: &remove, save: &save, dry_run: dry, fetches: Default::default() };
         let out = sweep(items, p, st, &d);
         (out, log.into_inner())
     }
@@ -1328,5 +1492,185 @@ mod tests {
         assert!(git_cfg(&f.repo, key).is_none(), "a dry run wrote git config");
         run(&f, std::slice::from_ref(&it), &policy(), &mut st, T0, "d", &no_gh, false);
         assert_eq!(git_cfg(&f.repo, key).as_deref(), Some("true"));
+    }
+
+    // ---- approved removal: plan, then apply
+
+    /// Make a plan (dry deps), or apply one (real removal through `worktree::rm`). Returns decisions and audit ops.
+    fn approve(f: &Fx, items: &[Item], p: &Policy, now: u64, plan: Option<&Plan>) -> (Option<Plan>, Vec<Decision>, Vec<(String, String)>) {
+        let log = RefCell::new(Vec::new());
+        let audit = |op: &str, run: &str, _x: Value| log.borrow_mut().push((op.to_string(), run.to_string()));
+        let declared: Vec<String> = f.cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let proof = |wt: &Path, fetched: bool, head: Option<&str>| rm_proof(&f.cfg, wt, fetched, head, &no_gh);
+        let remove = |it: &Item| -> Result<()> {
+            worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: Some(&proof) }).map(|_| ())
+        };
+        let save = |_: &AutoState| -> Result<()> { Ok(()) };
+        let d = Deps { now, day: "d".into(), gh: &no_gh, audit: &audit, remove: &remove, save: &save, dry_run: plan.is_none(), fetches: Default::default() };
+        match plan {
+            None => {
+                let (pl, dec) = make_plan(items, p, &d);
+                (Some(pl), dec, log.into_inner())
+            }
+            Some(pl) => {
+                let dec = apply_plan(pl, items, p, &d);
+                (None, dec, log.into_inner())
+            }
+        }
+    }
+
+    fn merged_wt(f: &Fx, branch: &str, file: &str) -> Item {
+        let o = new_wt(f, branch);
+        let sha = push_commit(&o, file);
+        merge_into_origin_main(f, &sha);
+        item(f, &o, Some(2 * DAY))
+    }
+
+    #[test]
+    fn a_plan_lists_safe_worktrees_and_changes_nothing() {
+        let f = fx("plan-ro");
+        let it = merged_wt(&f, "feat/pr", "a.txt");
+        let fresh = item(&f, &new_wt(&f, "feat/fresh-plan"), Some(2 * DAY));
+        // A long grace period and a cap of 1 do not matter to a plan: the user is the grace period.
+        let p = Policy { merged_after: DAY, idle_after: 14 * DAY, grace: 30 * DAY, daily_cap: 1 };
+        let (plan, dec, audit) = approve(&f, &[it.clone(), fresh.clone()], &p, T0, None);
+        let plan = plan.unwrap();
+        assert_eq!(plan.entries.len(), 1, "{dec:?}");
+        assert_eq!(plan.entries[0].run, it.key);
+        assert_eq!(plan.entries[0].head, g(&it.worktree, &["rev-parse", "HEAD"]));
+        assert_eq!(plan.id.len(), 6);
+        assert!(dec.iter().any(|d| d.run == it.key && d.action == "planned"), "{dec:?}");
+        assert!(audit.is_empty(), "a plan writes no audit: {audit:?}");
+        assert!(it.worktree.is_dir() && fresh.worktree.is_dir());
+        let key = format!("branch.{}.setu-pushed", "feat/pr");
+        assert!(git_cfg(&f.repo, &key).is_none(), "a plan wrote git config");
+    }
+
+    #[test]
+    fn applying_a_plan_removes_exactly_its_entries_past_cap_and_grace() {
+        let f = fx("plan-apply");
+        let a = merged_wt(&f, "feat/pa", "a.txt");
+        let b = merged_wt(&f, "feat/pb", "b.txt");
+        let p = Policy { merged_after: DAY, idle_after: 14 * DAY, grace: 30 * DAY, daily_cap: 1 };
+        let (plan, _, _) = approve(&f, &[a.clone(), b.clone()], &p, T0, None);
+        let plan = plan.unwrap();
+        assert_eq!(plan.entries.len(), 2);
+        // Made after the plan: eligible too, but the user never saw it.
+        let c = merged_wt(&f, "feat/pc", "c.txt");
+        let (_, dec, audit) = approve(&f, &[a.clone(), b.clone(), c.clone()], &p, T0 + 60, Some(&plan));
+        assert_eq!(dec.iter().filter(|d| d.action == "removed").count(), 2, "{dec:?}");
+        assert!(!a.worktree.exists() && !b.worktree.exists());
+        assert!(c.worktree.is_dir(), "a worktree outside the plan is never removed");
+        assert_eq!(audit.iter().filter(|(op, _)| op == "autoremove-approved-removed").count(), 2, "{audit:?}");
+    }
+
+    #[test]
+    fn applying_keeps_a_worktree_used_or_changed_since_the_plan() {
+        let f = fx("plan-keep");
+        let used = merged_wt(&f, "feat/used", "u.txt");
+        let moved = merged_wt(&f, "feat/moved", "m.txt");
+        let gone = merged_wt(&f, "feat/gone", "g.txt");
+        let (plan, _, _) = approve(&f, &[used.clone(), moved.clone(), gone.clone()], &policy(), T0, None);
+        let plan = plan.unwrap();
+        assert_eq!(plan.entries.len(), 3);
+        // used: a newer recorded stop. moved: a new local commit. gone: no longer registered.
+        let mut used_now = used.clone();
+        used_now.events.stopped = Some(T0 - 10);
+        fs::write(moved.worktree.join("new.txt"), "n\n").unwrap();
+        g(&moved.worktree, &["add", "new.txt"]);
+        g(&moved.worktree, &["commit", "-q", "-m", "new"]);
+        let (_, dec, _) = approve(&f, &[used_now, moved.clone()], &policy(), T0 + 60, Some(&plan));
+        assert!(dec.iter().all(|d| d.action == "kept"), "{dec:?}");
+        let why = |k: &str| dec.iter().find(|d| d.run == k).map(|d| d.reason.clone()).unwrap_or_default();
+        assert_eq!(why(&used.key), "used since the plan was made");
+        assert!(!why(&moved.key).is_empty());
+        assert_eq!(why(&gone.key), "no longer a registered run");
+        assert!(used.worktree.is_dir() && moved.worktree.is_dir() && gone.worktree.is_dir());
+    }
+
+    #[test]
+    fn applying_keeps_an_idle_worktree_whose_head_moved_since_the_plan() {
+        // Eligible by idle age alone (pushed, clean, unmerged), so a new pushed commit keeps it
+        // eligible: only the HEAD check can keep it.
+        let f = fx("plan-head");
+        let o = new_wt(&f, "feat/idle");
+        push_commit(&o, "i.txt");
+        let it = item(&f, &o, Some(15 * DAY));
+        let (plan, dec, _) = approve(&f, std::slice::from_ref(&it), &policy(), T0, None);
+        let plan = plan.unwrap();
+        assert_eq!(plan.entries.len(), 1, "{dec:?}");
+        assert!(plan.entries[0].reason.starts_with("idle"), "{:?}", plan.entries);
+        push_commit(&o, "j.txt");
+        let (_, dec, _) = approve(&f, std::slice::from_ref(&it), &policy(), T0 + 60, Some(&plan));
+        assert_eq!(dec[0].action, "kept", "{dec:?}");
+        assert_eq!(dec[0].reason, "its HEAD moved since the plan was made");
+        assert!(it.worktree.is_dir());
+    }
+
+    #[test]
+    fn an_excluded_tool_cache_no_longer_makes_a_worktree_dirty() {
+        let f = fx("plan-exclude");
+        let it = merged_wt(&f, "feat/tool", "t.txt");
+        fs::create_dir_all(it.worktree.join(".toolcache")).unwrap();
+        fs::write(it.worktree.join(".toolcache/hook.json"), "{}\n").unwrap();
+        let (plan, dec, _) = approve(&f, std::slice::from_ref(&it), &policy(), T0, None);
+        assert!(plan.unwrap().entries.is_empty());
+        assert!(dec.iter().any(|d| d.reason.contains("[dirty]")), "{dec:?}");
+        let mut cfg = f.cfg.clone();
+        cfg.worktree.exclude = vec![".toolcache".into()];
+        sync_excludes(std::slice::from_ref(&cfg));
+        let (plan, dec, _) = approve(&f, std::slice::from_ref(&it), &policy(), T0, None);
+        let plan = plan.unwrap();
+        assert_eq!(plan.entries.len(), 1, "{dec:?}");
+        let (_, dec, _) = approve(&f, std::slice::from_ref(&it), &policy(), T0 + 60, Some(&plan));
+        assert_eq!(dec[0].action, "removed", "{dec:?}");
+        // The cache was archived with the other ignored files, not lost.
+        let tars: Vec<_> = walk_files(&f.archives).into_iter().filter(|p| p.extension().is_some_and(|e| e == "tar")).collect();
+        assert_eq!(tars.len(), 1, "{tars:?}");
+        let listing = std::process::Command::new("tar").arg("-tf").arg(&tars[0]).output().unwrap();
+        assert!(String::from_utf8_lossy(&listing.stdout).contains(".toolcache/hook.json"));
+    }
+
+    fn walk_files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unmanaged_lists_only_worktrees_setu_has_no_run_for() {
+        let f = fx("unmanaged");
+        let o = new_wt(&f, "feat/managed");
+        let raw = f.root.join("elsewhere/raw");
+        g(&f.repo, &["worktree", "add", "-q", "-b", "raw-branch", raw.to_str().unwrap(), "main"]);
+        let registered: BTreeSet<PathBuf> = [o.path.clone()].into_iter().collect();
+        let list = unmanaged(std::slice::from_ref(&f.cfg), &registered);
+        let paths: Vec<PathBuf> = list.iter().map(|(_, p)| p.canonicalize().unwrap()).collect();
+        assert_eq!(paths, vec![raw.canonicalize().unwrap()], "{list:?}");
+        assert_eq!(list[0].0, "app");
+    }
+
+    #[test]
+    fn a_plan_round_trips_through_the_database() {
+        let f = fx("plan-db");
+        assert_eq!(load_plan(&f.ops).unwrap(), None);
+        let plan = Plan { id: "abc123".into(), created: T0, entries: vec![PlanEntry { run: "app/x".into(), head: "deadbeef".into(), last_event: T0 - 5, reason: "merged".into() }] };
+        save_plan(&f.ops, Some(&plan)).unwrap();
+        assert_eq!(load_plan(&f.ops).unwrap(), Some(plan));
+        // The auto-remove state is saved separately and never touches the plan.
+        save_state(&f.ops, &AutoState::default()).unwrap();
+        assert!(load_plan(&f.ops).unwrap().is_some());
+        save_plan(&f.ops, None).unwrap();
+        assert_eq!(load_plan(&f.ops).unwrap(), None);
     }
 }

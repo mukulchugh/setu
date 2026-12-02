@@ -133,6 +133,7 @@ autostart = true                          # false: on-demand, see On-demand work
 base     = "origin/staging"               # base for `setu new` (default: origin/staging, else the default branch)
 link     = ["apps/web/.env.local"]        # symlinked from main into every worktree
 copy     = ["config/local.json"]          # ignored files copied from main on `setu new`
+exclude  = [".toolcache"]                 # untracked tool output that never counts as unsaved work
 min_free = "10GiB"                        # refuse `setu new` below this much free disk
 
 [[setup.step]]                            # run once by `setu new`; replaces the automatic install
@@ -158,6 +159,8 @@ clean_after = "7d"
 Every proc also gets `PORT` (its `web` port), `SETU_PROJECT`, `SETU_RUN` and `SETU_URL`.
 
 **Shared env files.** `[worktree] link` makes Setu symlink each listed file from `main` into every worktree. It does this on `setu new`, on adopt, and before every start, but only where the file is missing; an existing file is never replaced. This is the usual way to share one `.env.local`.
+
+**Tool caches.** An editor or agent tool that drops an untracked cache file into every worktree makes each one look like it has local changes, so neither `setu rm` nor auto-removal will touch it. List such paths in `[worktree] exclude`: Setu adds them to the repo's `info/exclude`, so git ignores them, and `setu rm` archives them with the other ignored files.
 
 ## Recipes
 
@@ -283,6 +286,7 @@ setu forget feat-login              # unregister only; files untouched
 - **What `setu rm` checks before deleting:** it refuses if the worktree has uncommitted or untracked changes, unpushed commits (unless proven merged), a live process inside it, or a writer claim. Ignored files that can't be rebuilt, such as local databases, are archived first in `~/.local/share/setu/archive/`.
 - **Writer claims.** `setu claim <run>` tells other agents and Setu that you're editing this worktree. While it's held, removal, restart from another actor, and disk cleaning are refused. `setu release` drops it, and a claim whose process has died is considered stale.
 - **Auto-removal** is off by default. Turn it on in the [global config](#global-config) and Setu removes worktrees that are proven merged, or that are clean, fully pushed and idle past `idle_after`. It waits out a grace period and removes at most `daily_cap` a day. Each candidate is shown in `setu ls` and the app before removal, and pinning it keeps it. Anything with local changes or unpushed work is never removed automatically.
+- **Approved removal** works with auto-removal on or off. `setu autoremove --plan` applies the same rules, lists every worktree that is safe to remove now with the reason, lists what it keeps and why, and saves the list under a short id. `setu autoremove --apply <id>` then removes exactly that list, within a day. Each worktree is checked again first: one used, moved to a new commit, pinned or changed since the plan is kept. Your approval stands in for the grace period and the daily cap. Over MCP an agent can make a plan but not apply one; applying is a CLI command for you. The plan also lists worktrees of the same repo that Setu does not manage (made with `git worktree add` or another tool), which Setu never removes; `setu adopt <path>` brings one under management.
 - **`setu cd`** needs a small shell function in `~/.zshrc`:
 
   ```bash
@@ -293,6 +297,7 @@ setu forget feat-login              # unregister only; files untouched
 
 ```bash
 setu disk                 # what each worktree really costs (APFS clones counted once)
+setu disk --worktrees     # also each worktree's own files, which only removing it frees (slow)
 setu disk clean           # preview what can go
 setu disk clean --apply   # delete it, and report the space actually freed
 ```
@@ -345,10 +350,11 @@ In Cursor's `~/.cursor/mcp.json`: `"setu": { "command": "setu", "args": ["mcp"] 
 | `setu alias …` | Custom URLs, see [URLs](#urls-and-custom-domains) |
 | `setu claim` / `release` / `claims` | Writer claims |
 | `setu env …` | Env layers, see [Env](#env-and-secrets) |
-| `setu disk [clean [--apply]]` | Disk report and cleaning |
+| `setu disk [--worktrees] [clean [--apply]]` | Disk report and cleaning |
 | `setu recipes [ls\|show <name>]` | Recipes |
 | `setu history [run] [--kind …]` | Audit log of env, worktree, disk and auto-removal events (names only) |
 | `setu autoremove [--dry-run]` | Evaluate auto-removal now |
+| `setu autoremove --plan` / `--apply <id>` / `--show` | List what is safe to remove, remove exactly that list, or print the stored list |
 | `setu` | First run: set everything up. Afterwards: `setu ls` |
 | `setu setup [--dry-run\|--yes\|--undo]` | Login service, PATH, DNS, Setu.app |
 | `setu doctor [--json]` | Check every layer and print the exact fix |

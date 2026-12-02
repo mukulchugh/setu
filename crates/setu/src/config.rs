@@ -48,6 +48,8 @@ struct RawWorktree {
     link: Vec<String>,
     #[serde(default)]
     copy: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
     min_free: Option<String>,
 }
 
@@ -234,12 +236,12 @@ pub(crate) fn convert_disk(d: RawDisk) -> Result<(Vec<RawItem>, Vec<DiskStore>)>
 }
 
 fn convert_worktree(r: RawWorktree) -> Result<WorktreeCfg> {
-    for p in r.link.iter().chain(r.copy.iter()) {
+    for p in r.link.iter().chain(r.copy.iter()).chain(r.exclude.iter()) {
         // `*` has no meaning here; reject it instead of guessing.
         if p.contains('*') {
             bail!("[worktree] path {p:?} must not contain '*'");
         }
-        validate_disk_path(p).context("[worktree] link/copy")?;
+        validate_disk_path(p).context("[worktree] link/copy/exclude")?;
     }
     if let Some(b) = &r.base {
         if b.is_empty() || b.starts_with('-') {
@@ -247,7 +249,7 @@ fn convert_worktree(r: RawWorktree) -> Result<WorktreeCfg> {
         }
     }
     let min_free = r.min_free.as_deref().map(parse_size).transpose().context("[worktree] min_free")?;
-    Ok(WorktreeCfg { base: r.base, link: r.link, copy: r.copy, min_free })
+    Ok(WorktreeCfg { base: r.base, link: r.link, copy: r.copy, exclude: r.exclude, min_free })
 }
 
 pub(crate) fn parse_project(text: &str, file: &Path) -> Result<ProjectConfig> {
@@ -781,10 +783,12 @@ run = "bun worker {{literal}}"
         assert_eq!(c.worktree.link, ["apps/web/.env.local"]);
         assert_eq!(c.worktree.copy, ["data/seed.db"]);
         assert_eq!(c.worktree.min_free, Some(1 << 30));
+        let e = parse_project(&format!("{SAMPLE}\n[worktree]\nexclude = [\".toolcache\", \"tools/cache\"]\n"), Path::new("x.toml")).unwrap();
+        assert_eq!(e.worktree.exclude, vec![".toolcache".to_string(), "tools/cache".to_string()]);
         assert_eq!(c.setup_steps.len(), 2);
         assert_eq!(c.setup_steps[0].inputs, ["bun.lock"]);
         assert!(sample().setup_steps.is_empty() && sample().worktree.link.is_empty());
-        for bad in ["[worktree]\nlink = [\"../x\"]", "[worktree]\ncopy = [\"/abs\"]", "[worktree]\nbase = \"-x\"", "[worktree]\nlink = [\"a/*\"]", "[[setup.step]]\nname = \"a\"\nrun = \"\"", "[worktree]\nnope = 1"] {
+        for bad in ["[worktree]\nlink = [\"../x\"]", "[worktree]\ncopy = [\"/abs\"]", "[worktree]\nbase = \"-x\"", "[worktree]\nlink = [\"a/*\"]", "[worktree]\nexclude = [\"../x\"]", "[worktree]\nexclude = [\"/abs\"]", "[[setup.step]]\nname = \"a\"\nrun = \"\"", "[worktree]\nnope = 1"] {
             assert!(parse_project(&format!("{SAMPLE}\n{bad}"), Path::new("t.toml")).is_err(), "{bad}");
         }
     }

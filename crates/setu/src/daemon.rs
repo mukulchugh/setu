@@ -20,8 +20,8 @@ use crate::state::{self, State};
 use crate::supervisor::{self, ExitEvent, ExitTx};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1692,8 +1692,10 @@ impl Daemon {
         (inner.configs.clone(), inner.state.runs.clone())
     }
 
-    /// `disk.report`: declared items per worktree, stores health, volume free space.
-    pub async fn disk_report(&self, measure_deps: bool) -> Result<Value> {
+    /// `disk.report`: declared items per worktree, stores health, volume free space. With
+    /// `measure_worktrees`, also each worktree's own files outside its declared items (`rest`):
+    /// the source checkout and anything undeclared, which removing the worktree frees.
+    pub async fn disk_report(&self, measure_deps: bool, measure_worktrees: bool) -> Result<Value> {
         let (configs, runs) = self.snapshot();
         let db = self.db.clone();
         let cache = self.store_sizes.clone();
@@ -1720,12 +1722,32 @@ impl Daemon {
                         })
                         .collect::<Vec<_>>()
                 });
+                let all = all_worktrees(&db, &configs, &runs);
+                // Each worktree's own files, a few at a time (each walk is mostly getattrlist calls).
+                let rest: Vec<Option<disk_measure::Size>> = if measure_worktrees {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let slots: Vec<std::sync::Mutex<Option<disk_measure::Size>>> = all.iter().map(|_| std::sync::Mutex::new(None)).collect();
+                    std::thread::scope(|ws| {
+                        for _ in 0..4 {
+                            ws.spawn(|| loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((cfg, wt)) = all.get(i) else { break };
+                                let quick = disk::Policy { measure: false, measure_deps: false, include_unmanaged: false };
+                                let skip: BTreeSet<PathBuf> = disk::candidates(cfg, wt, quick, now).into_iter().map(|c| c.path).collect();
+                                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_measure::measure_except(&wt.worktree, &skip));
+                            });
+                        }
+                    });
+                    slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+                } else {
+                    vec![None; all.len()]
+                };
                 let mut worktrees = Vec::new();
                 let mut free = 0;
-                for (cfg, wt) in all_worktrees(&db, &configs, &runs) {
+                for ((cfg, wt), rest) in all.iter().zip(rest) {
                     free = disk::free_bytes(&wt.worktree);
-                    let items = disk::candidates(&cfg, &wt, policy, now);
-                    if items.is_empty() {
+                    let items = disk::candidates(cfg, wt, policy, now);
+                    if items.is_empty() && rest.is_none() {
                         continue;
                     }
                     worktrees.push(json!({
@@ -1734,6 +1756,7 @@ impl Daemon {
                         "status": wt.status,
                         "stopped_at": wt.stopped_at,
                         "items": items,
+                        "rest": rest,
                     }));
                 }
                 let stores = stores.join().map_err(|_| anyhow!("measuring the shared stores panicked"))?;
@@ -2059,12 +2082,30 @@ impl Daemon {
         autoremove::candidates_json(&st, &gcfg.auto_remove)
     }
 
+    /// Remove one auto-removal item, after re-checking live state: pinned, or used since the snapshot.
+    fn ar_remove(self: &Arc<Self>, rt: &tokio::runtime::Handle, it: &autoremove::Item) -> Result<()> {
+        {
+            let inner = self.lock();
+            let r = inner.state.runs.get(&it.key).ok_or_else(|| anyhow!("run is no longer registered"))?;
+            if r.pinned {
+                bail!("pinned since the evaluation started");
+            }
+            if autoremove::Events::from_record(r) != it.events || !matches!(r.status, RunStatus::Stopped | RunStatus::Crashed) {
+                bail!("the run was used since the evaluation started");
+            }
+        }
+        rt.block_on(self.worktree_rm("autoremove", None, &it.key, false)).map(|_| ())
+    }
+
     /// One auto-removal evaluation now (the hourly tick calls this too). `dry_run` decides and
     /// reports without removing, auditing or saving. Blocking work runs on the blocking pool with a deadline.
     pub async fn autoremove(self: &Arc<Self>, dry_run: bool) -> Result<Value> {
         let gcfg = globalcfg::GlobalConfig::load()?;
         if !gcfg.auto_remove.enabled && !dry_run {
-            bail!("auto_remove is off. Set `enabled = true` under [auto_remove] in {}, or preview with `setu autoremove --dry-run`", globalcfg::config_path().display());
+            bail!(
+                "auto_remove is off. Review and approve removals with `setu autoremove --plan`, then `setu autoremove --apply <id>`; or set `enabled = true` under [auto_remove] in {} for hourly removal",
+                globalcfg::config_path().display()
+            );
         }
         let policy = autoremove::check_cfg(&gcfg.auto_remove)?;
         self.record_request_times();
@@ -2074,26 +2115,14 @@ impl Daemon {
         let rt = tokio::runtime::Handle::current();
         let job = tokio::task::spawn_blocking(move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
+            autoremove::sync_excludes(&cfgs);
             let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
             let mut st = autoremove::load_state(&me.db)?;
             let now = crate::disk::now_secs();
             let audit = |op: &str, run: &str, extra: Value| worktree::audit("autoremove", None, op, run, extra);
-            let remove = |it: &autoremove::Item| -> Result<()> {
-                // Re-check against live state right before deleting: pinned, or anything happened since the snapshot.
-                {
-                    let inner = me.lock();
-                    let r = inner.state.runs.get(&it.key).ok_or_else(|| anyhow!("run is no longer registered"))?;
-                    if r.pinned {
-                        bail!("pinned since the evaluation started");
-                    }
-                    if autoremove::Events::from_record(r) != it.events || !matches!(r.status, RunStatus::Stopped | RunStatus::Crashed) {
-                        bail!("the run was used since the evaluation started");
-                    }
-                }
-                rt.block_on(me.worktree_rm("autoremove", None, &it.key, false)).map(|_| ())
-            };
+            let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |s: &autoremove::AutoState| autoremove::save_state(&me.db, s);
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run };
+            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
             let decisions = autoremove::sweep(&items, &policy, &mut st, &deps);
             let mut pruned = Vec::new();
             if !dry_run {
@@ -2106,6 +2135,84 @@ impl Daemon {
             Ok(json!({ "dry_run": dry_run, "decisions": decisions, "removed_today": st.removals.count, "daily_cap": policy.daily_cap, "pruned_archives": pruned.len() }))
         });
         tokio::time::timeout(Duration::from_secs(3600), job).await.map_err(|_| anyhow!("auto-remove evaluation timed out after an hour"))??
+    }
+
+    /// `setu autoremove --plan`: evaluate every run with the normal thresholds but no grace period,
+    /// store the eligible ones as a plan and return it. Removes nothing; works with auto-removal off.
+    pub async fn autoremove_plan(self: &Arc<Self>) -> Result<Value> {
+        let gcfg = globalcfg::GlobalConfig::load()?;
+        let policy = autoremove::check_cfg(&gcfg.auto_remove)?;
+        self.record_request_times();
+        let runs = self.lock().state.runs.clone();
+        let cfgs = config::load_all()?;
+        let me = Arc::clone(self);
+        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
+            autoremove::sync_excludes(&cfgs);
+            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let now = crate::disk::now_secs();
+            let audit = |_: &str, _: &str, _: Value| {};
+            let remove = |_: &autoremove::Item| -> Result<()> { bail!("a plan never removes") };
+            let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
+            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
+            let (plan, decisions) = autoremove::make_plan(&items, &policy, &deps);
+            autoremove::save_plan(&me.db, (!plan.entries.is_empty()).then_some(&plan))?;
+            if !plan.entries.is_empty() {
+                worktree::audit("autoremove", None, "autoremove-planned", "", json!({ "plan": plan.id, "entries": plan.entries.len() }));
+            }
+            let registered: BTreeSet<PathBuf> = runs.values().map(|r| r.spec.worktree.clone()).collect();
+            let unmanaged: Vec<Value> = autoremove::unmanaged(&cfgs, &registered).into_iter().map(|(p, path)| json!({ "project": p, "path": path })).collect();
+            Ok(json!({
+                "id": (!plan.entries.is_empty()).then(|| plan.id.clone()),
+                "created": plan.created,
+                "expires": plan.created + autoremove::PLAN_KEEP_SECS,
+                "entries": plan.entries,
+                "decisions": decisions,
+                "unmanaged": unmanaged,
+            }))
+        });
+        tokio::time::timeout(Duration::from_secs(3 * 3600), job).await.map_err(|_| anyhow!("making the plan timed out after three hours"))??
+    }
+
+    /// Read-only: the stored plan, or null.
+    pub fn autoremove_plan_show(&self) -> Result<Value> {
+        Ok(serde_json::to_value(autoremove::load_plan(&self.db)?)?)
+    }
+
+    /// `setu autoremove --apply <id>`: remove the stored plan's entries that are still eligible,
+    /// unused and at the planned HEAD. The plan is consumed whatever happens.
+    pub async fn autoremove_apply(self: &Arc<Self>, id: &str) -> Result<Value> {
+        let gcfg = globalcfg::GlobalConfig::load()?;
+        let policy = autoremove::check_cfg(&gcfg.auto_remove)?;
+        let plan = autoremove::load_plan(&self.db)?.ok_or_else(|| anyhow!("no plan to apply; make one with `setu autoremove --plan`"))?;
+        if plan.id != id {
+            bail!("plan {id} is not the current plan ({}); run `setu autoremove --plan` again and apply the id it prints", plan.id);
+        }
+        let now = crate::disk::now_secs();
+        if now.saturating_sub(plan.created) > autoremove::PLAN_KEEP_SECS {
+            autoremove::save_plan(&self.db, None)?;
+            bail!("plan {id} is older than a day; run `setu autoremove --plan` again");
+        }
+        self.record_request_times();
+        let runs = self.lock().state.runs.clone();
+        let cfgs = config::load_all()?;
+        let me = Arc::clone(self);
+        let rt = tokio::runtime::Handle::current();
+        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
+            // Consumed up front: a plan is approved once, even if this run is interrupted.
+            autoremove::save_plan(&me.db, None)?;
+            autoremove::sync_excludes(&cfgs);
+            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let audit = |op: &str, run: &str, extra: Value| worktree::audit("autoremove", None, op, run, extra);
+            let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
+            let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
+            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+            let decisions = autoremove::apply_plan(&plan, &items, &policy, &deps);
+            let removed = decisions.iter().filter(|d| d.action == "removed").count();
+            Ok(json!({ "plan": plan.id, "decisions": decisions, "removed": removed }))
+        });
+        tokio::time::timeout(Duration::from_secs(6 * 3600), job).await.map_err(|_| anyhow!("applying the plan timed out after six hours"))??
     }
 
     pub fn claim(&self, actor: &str, client: Option<&str>, wanted: &str, holder: &str, pid: Option<i32>) -> Result<Value> {
@@ -2750,13 +2857,13 @@ mod tests {
         }
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let d = Daemon::new(tx).unwrap();
-        let r = d.disk_report(false).await.unwrap();
+        let r = d.disk_report(false, false).await.unwrap();
         let stores = r["stores"].as_array().unwrap();
         assert_eq!(stores.len(), 1, "one row per store, not per project: {stores:?}");
         assert_eq!((stores[0]["project"].as_str(), stores[0]["logical"].as_u64()), (Some("a, b"), Some(100)));
         // Within STORE_TTL the size comes from the cache, not a new walk.
         std::fs::write(store.join("b"), vec![0u8; 50]).unwrap();
-        assert_eq!(d.disk_report(false).await.unwrap()["stores"][0]["logical"].as_u64(), Some(100));
+        assert_eq!(d.disk_report(false, false).await.unwrap()["stores"][0]["logical"].as_u64(), Some(100));
         drop(sb);
     }
 
@@ -4249,5 +4356,31 @@ while True:
         assert_eq!(l["off"], true);
         assert!(l["text"].as_str().unwrap().contains("is off"), "{l}");
         f.d.stop(&f.k, RunStatus::Stopped).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_the_user_applies_a_plan_and_only_the_current_fresh_one() {
+        let f = fixture(&[], "");
+        let now = crate::disk::now_secs();
+        let plan = autoremove::Plan { id: "a1b2c3".into(), created: now, entries: vec![] };
+        autoremove::save_plan(&f.d.db, Some(&plan)).unwrap();
+        // An agent (MCP) can never apply, and the refusal leaves the plan in place.
+        let e = crate::api::handle(&f.d, &json!({ "cmd": "autoremove.apply", "id": "a1b2c3", "actor": "mcp" })).await.unwrap_err();
+        assert!(format!("{e:#}").contains("agents can only make a plan"), "{e:#}");
+        assert!(autoremove::load_plan(&f.d.db).unwrap().is_some());
+        // A wrong id is refused without consuming the plan.
+        let e = f.d.autoremove_apply("ffffff").await.unwrap_err();
+        assert!(format!("{e:#}").contains("is not the current plan"), "{e:#}");
+        assert!(autoremove::load_plan(&f.d.db).unwrap().is_some());
+        // The right id consumes it: a second apply finds nothing.
+        let out = f.d.autoremove_apply("a1b2c3").await.unwrap();
+        assert_eq!(out["removed"], 0);
+        assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());
+        assert!(format!("{:#}", f.d.autoremove_apply("a1b2c3").await.unwrap_err()).contains("no plan to apply"));
+        // A plan older than a day is refused and dropped.
+        let old = autoremove::Plan { id: "0ld000".into(), created: now - autoremove::PLAN_KEEP_SECS - 60, entries: vec![] };
+        autoremove::save_plan(&f.d.db, Some(&old)).unwrap();
+        assert!(format!("{:#}", f.d.autoremove_apply("0ld000").await.unwrap_err()).contains("older than a day"));
+        assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());
     }
 }
