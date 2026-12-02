@@ -5,7 +5,9 @@
 //!
 //! Slots are `flock`ed files: the kernel drops a lock when its holder exits, so a killed job never
 //! leaves a stale slot. Lock files are opened close-on-exec, so a daemon a job leaves behind
-//! (an Nx daemon, a watcher) does not keep the slot.
+//! (a build daemon, a watcher) does not keep the slot. SIGTERM, SIGHUP and SIGINT sent to
+//! `setu heavy` are passed on to the job, so stopping the wrapper stops the job; SIGKILL cannot be
+//! passed on, and then the job runs on outside the slot.
 
 use crate::disk::human_bytes;
 use crate::globalcfg::{GlobalConfig, HeavyCfg};
@@ -58,8 +60,19 @@ fn sysctl<T: Copy>(name: &str) -> Option<T> {
     (r == 0 && len == std::mem::size_of::<T>()).then_some(v)
 }
 
-#[cfg(target_os = "macos")]
+/// `SETU_TEST_PRESSURE=<level>` replaces the pressure reading (and reports 100% free), so e2e
+/// scripts do not depend on the machine they run on.
 pub fn mem_state() -> MemState {
+    let mut m = read_mem_state();
+    if let Some(l) = std::env::var("SETU_TEST_PRESSURE").ok().and_then(|v| v.parse().ok()) {
+        m.level = Some(l);
+        m.free_percent = Some(100);
+    }
+    m
+}
+
+#[cfg(target_os = "macos")]
+fn read_mem_state() -> MemState {
     let swap = sysctl::<libc::xsw_usage>("vm.swapusage");
     MemState {
         level: sysctl::<i32>("kern.memorystatus_vm_pressure_level"),
@@ -71,7 +84,7 @@ pub fn mem_state() -> MemState {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn mem_state() -> MemState {
+fn read_mem_state() -> MemState {
     MemState::default()
 }
 
@@ -250,13 +263,30 @@ pub fn main(args: &[String]) -> Result<()> {
     }
 }
 
-/// Run the job in the foreground with the slot held, and exit with its status.
+/// The running job, for the signal handler.
+static JOB: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn pass_on(sig: libc::c_int) {
+    let pid = JOB.load(std::sync::atomic::Ordering::Relaxed);
+    if pid > 0 {
+        // SAFETY: kill(2) is async-signal-safe.
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+/// Run the job in the foreground with the slot held, pass stop signals on to it, and exit with its status.
 fn exec(cmd: &[String], slot: Option<Slot>) -> Result<()> {
-    let status = std::process::Command::new(&cmd[0])
+    let mut child = std::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .env(NESTED_ENV, slot.as_ref().map(|s| s.index.to_string()).unwrap_or_else(|| "nested".into()))
-        .status()
+        .spawn()
         .with_context(|| format!("running {}", cmd[0]))?;
+    JOB.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: pass_on only reads an atomic and calls kill(2).
+        unsafe { libc::signal(sig, pass_on as *const () as libc::sighandler_t) };
+    }
+    let status = child.wait().context("waiting for the job")?;
     drop(slot);
     use std::os::unix::process::ExitStatusExt;
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));

@@ -345,7 +345,7 @@ setu heavy                     # the slots in use, and whether a second job woul
 
 `setu heavy` lets at most `[heavy] slots` jobs run at once across every terminal and agent session (default 2). A job that would run alone always starts. A job that would run next to another waits until macOS reports normal memory pressure and at least `min_free_percent` of memory free, then starts. It prints why it waits and who holds the slots, and gives up after `wait_max`. A `setu heavy` inside a heavy job runs straight away, so a gate script that wraps its own steps does not wait on itself.
 
-Slots are locked files: the kernel releases a slot when its job exits or is killed, so nothing goes stale. A daemon a job leaves behind (an Nx daemon, a watcher) does not keep the slot. Exit codes pass through.
+Slots are locked files: the kernel releases a slot when its job exits or is killed, so nothing goes stale. A daemon a job leaves behind (a build daemon, a watcher) does not keep the slot. Exit codes pass through. SIGTERM, SIGHUP and SIGINT sent to `setu heavy` reach the job too, so a tool that times out and stops the wrapper stops the job; after a SIGKILL the job runs on outside the slot. Agents should run long jobs in the background or with a long timeout, since a job may wait for a slot first.
 
 Memory figures are physical footprint, the number Activity Monitor shows, not RSS. Each process counts once: in the agent session that started it, else in the git checkout it works in, else in its app.
 
