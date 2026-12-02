@@ -148,7 +148,10 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             let name = s(req, "name").ok_or_else(|| anyhow!("env.reveal needs a name"))?.to_string();
             blocking(d, move |d| d.env_reveal(&a, &sc, &name)).await
         }
-        "disk.report" => d.disk_report(req.get("deps").and_then(Value::as_bool).unwrap_or(false)).await,
+        "disk.report" => {
+            let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);
+            d.disk_report(flag("deps"), flag("worktrees")).await
+        }
         "disk.clean" => {
             d.disk_clean(
                 req.get("apply").and_then(Value::as_bool).unwrap_or(false),
@@ -235,6 +238,16 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             blocking(d, move |d| d.alias_list(k.as_deref())).await
         }
         "autoremove.candidates" => blocking(d, |d| d.autoremove_candidates()).await,
+        "autoremove.plan" => d.autoremove_plan().await,
+        "autoremove.plan.show" => blocking(d, |d| d.autoremove_plan_show()).await,
+        "autoremove.apply" => {
+            // Approval is the user's: an agent can make and show a plan, never apply one.
+            if actor(req) == "mcp" {
+                bail!("agents can only make a plan; ask the user to run `setu autoremove --apply <id>`");
+            }
+            let id = s(req, "id").ok_or_else(|| anyhow!("autoremove.apply needs the plan id"))?.to_string();
+            d.autoremove_apply(&id).await
+        }
         other => bail!("unknown cmd {other}"),
     }
 }

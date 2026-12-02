@@ -148,5 +148,44 @@ sed -i.bak 's/enabled = true/enabled = false/' "$SETU_HOME/config/config.toml"
 refusal=$("$BIN" autoremove 2>&1 || true)
 echo "$refusal" | grep -q "auto_remove is off" || fail "disabled run should refuse: $refusal"
 echo "$refusal"
+echo "$refusal" | grep -q "autoremove --plan" || fail "the refusal should point at the approval flow"
+
+step "approved removal with auto-removal off: a tool cache keeps it until excluded"
+"$BIN" unpin ar/feat-merged >/dev/null
+mkdir -p "$M/.toolcache" && echo '{}' > "$M/.toolcache/hook.json"
+OUT=$("$BIN" autoremove --plan); echo "$OUT"
+echo "$OUT" | grep -q "ar/feat-merged .*\[dirty\].*\.toolcache" || fail "the tool cache should keep it as dirty"
+echo "$OUT" | grep -q "ar/feat-dirty .*\[dirty\]" || fail "the real work should be kept as dirty"
+echo "$OUT" | grep -q "nothing is safe to remove now" || fail "no plan expected yet"
+printf '\n[worktree]\nmin_free = "1MiB"\nexclude = [".toolcache"]\n' > "$SB/wt.toml"
+sed -i.bak '/^\[worktree\]/,$d' "$SETU_HOME/config/projects/ar.toml"
+cat "$SB/wt.toml" >> "$SETU_HOME/config/projects/ar.toml"
+$G -C "$SB/app.git" worktree add -q -b raw "$SB/elsewhere/raw" main   # a worktree Setu does not manage
+OUT=$("$BIN" autoremove --plan); echo "$OUT"
+echo "$OUT" | grep -q "would remove (1)" || fail "the merged worktree should now be planned"
+echo "$OUT" | grep -q "ar/feat-merged .*merged" || fail "planned with its reason"
+echo "$OUT" | grep -q "$SB/elsewhere/raw" || fail "the unmanaged worktree should be listed"
+ID=$(echo "$OUT" | sed -n 's/^plan \([0-9a-f]\{6\}\):.*/\1/p')
+[ -n "$ID" ] || fail "no plan id printed"
+[ -d "$M" ] || fail "a plan removed something"
+"$BIN" autoremove --show | grep -q "plan $ID: 1 worktree" || fail "--show should print the stored plan"
+WRONG=$("$BIN" autoremove --apply ffffff 2>&1 || true)
+echo "$WRONG" | grep -q "is not the current plan" || fail "a wrong id must be refused: $WRONG"
+[ -d "$M" ] || fail "a refused apply removed something"
+OUT=$("$BIN" autoremove --apply "$ID"); echo "$OUT"
+echo "$OUT" | grep -q "ar/feat-merged .*removed" || fail "the planned worktree should be removed"
+[ ! -d "$M" ] || fail "merged worktree should be gone after apply"
+[ -f "$D/wip.txt" ] || fail "the dirty worktree was touched by apply"
+[ -d "$SB/elsewhere/raw" ] || fail "an unmanaged worktree was touched"
+ARC=$(ls -t "$SETU_HOME"/archive/ar/feat-merged/*.tar | head -1)
+tar -tf "$ARC" | grep -q '.toolcache/hook.json' || fail "the excluded cache should be archived, not lost"
+AGAIN=$("$BIN" autoremove --apply "$ID" 2>&1 || true)
+echo "$AGAIN" | grep -q "no plan to apply" || fail "a plan applies once: $AGAIN"
+"$BIN" history --kind autoremove --limit 200 --json | grep -q '"op": "autoremove-approved-removed"' || fail "approved removal not audited"
+
+step "disk --worktrees: each worktree's own files"
+OUT=$("$BIN" disk --worktrees); echo "$OUT"
+echo "$OUT" | grep -q "own files" || fail "disk --worktrees should show own files"
+echo "$OUT" | grep -q "worktrees' own files" || fail "disk --worktrees should total own files"
 
 echo; echo "ALL OK"

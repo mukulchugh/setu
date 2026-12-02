@@ -400,6 +400,7 @@ pub fn ensure_excludes(repo: &Path, rels: &[String]) -> Result<()> {
 /// Symlink the declared paths from the main worktree. Missing sources and existing targets are
 /// skipped with a warning; nothing is ever overwritten.
 pub fn link_files(cfg: &ProjectConfig, wt: &Path) -> Result<Vec<String>> {
+    ensure_excludes(&cfg.repo, &cfg.worktree.exclude)?;
     let mut warnings = Vec::new();
     if cfg.worktree.link.is_empty() {
         return Ok(warnings);
@@ -701,6 +702,12 @@ pub struct FactCtx {
 /// Gather the facts (blocking: fetch, status, log, libproc). Any git trouble becomes `Unknown`.
 pub fn collect_facts(wt: &Path, ctx: FactCtx) -> GuardInput {
     collect_facts_opt(wt, ctx, true)
+}
+
+/// `collect_facts` without the network fetch; `fetch` is reported as known. The caller fetched
+/// (or will report its own fetch result in `fetch`).
+pub fn collect_facts_offline(wt: &Path, ctx: FactCtx) -> GuardInput {
+    collect_facts_opt(wt, ctx, false)
 }
 
 /// `collect_facts`, optionally without the network fetch (a re-check right before deleting).

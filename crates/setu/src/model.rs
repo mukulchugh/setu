@@ -51,6 +51,10 @@ pub struct WorktreeCfg {
     pub link: Vec<String>,
     /// Ignored files copied from the main worktree.
     pub copy: Vec<String>,
+    /// Untracked paths that are disposable tool output (e.g. an editor or agent cache), added to the
+    /// repo's `info/exclude` so they never make a worktree look dirty. `setu rm` archives them like
+    /// any other ignored file, so nothing is lost.
+    pub exclude: Vec<String>,
     /// Refuse `new` when the volume has less free space than this.
     pub min_free: Option<u64>,
 }

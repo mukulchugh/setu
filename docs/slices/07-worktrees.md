@@ -75,6 +75,13 @@ Sources to port from (proven behaviour, not to copy blindly):
 | `grace` | `24h` |
 | `daily_cap` | `5` |
 
+### Approved removal (plan, then apply)
+Hourly removal stays off on a machine whose owner wants every cleanup reported first. `setu autoremove --plan` runs the same evaluation (rules 1 to 4, the same thresholds) with no grace period, stores the eligible worktrees as a plan (run, HEAD, last recorded use, reason) under a six-hex id in the `meta` table, and removes nothing. `setu autoremove --apply <id>` removes exactly that plan within a day: an entry used since, at a different HEAD, pinned or no longer eligible is kept, and every removal still goes through `rm` and its guards. The approval replaces the grace period and the daily cap. A plan is consumed by its first apply. Over MCP an agent can make a plan but not apply one. The plan also lists the repo's git worktrees that have no run, which Setu never removes.
+
+`[worktree] exclude` names untracked tool output (an agent or editor cache) that should never count as local changes. Setu appends the paths to the repo's `info/exclude` (on `new`, adopt and every evaluation), so `rm` archives them with the other ignored files. On one machine in Nov 2026, 22 of 147 skipped worktrees were dirty only because of such a cache.
+
+An evaluation fetches each repo once, not once per worktree: all worktrees share the repo's refs.
+
 ## Verification
 - **Unit tests, on temp git repos with a bare remote:**
   - new, adopt, rm and restore;

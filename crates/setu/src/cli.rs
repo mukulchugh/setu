@@ -18,7 +18,8 @@ setu: run every worktree's app and workers at its own local URL
   setu ls [--json]                list runs with URL, status and RAM
   setu logs [run] [proc] [-f]     show or follow logs
   setu pin|unpin [run]            keep a run up, or let idle stop it again
-  setu disk [--deps] [--json]     what each worktree's declared items really cost
+  setu disk [--deps] [--worktrees] [--json]
+                                     what each worktree's declared items really cost; --worktrees adds each worktree's own files
   setu disk clean [--apply] [--include-unmanaged]
                                      delete regenerable items of stopped runs past policy
   setu env ls <scope> [target]    scope: global | project <name> | profile <project>/<name> | worktree <run>
@@ -51,6 +52,9 @@ setu: run every worktree's app and workers at its own local URL
   setu release <run> [--as name]  drop a claim (without --as: whatever claim is there)
   setu claims                     who holds which worktree
   setu autoremove [--dry-run]     evaluate auto-removal now (needs [auto_remove] enabled) and print every decision
+  setu autoremove --plan          list every worktree that is safe to remove now and save it as a plan (removes nothing)
+  setu autoremove --apply <id>    remove exactly that plan's worktrees, re-checking each first (works with auto-removal off)
+  setu autoremove --show          print the stored plan
   setu history [run] [--kind env|worktree|disk|autoremove] [--limit N] [--json]
                                      recent audit events, newest first (names only, never values)
   setu start [run] <proc> [--as name]
@@ -277,6 +281,71 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
                     detail
                 );
             }
+            Ok(())
+        }
+        Some("autoremove") if args.iter().any(|a| a == "--show") => {
+            let plan = api::call(json!({ "cmd": "autoremove.plan.show" })).await?;
+            if plan.is_null() {
+                println!("no stored plan; make one with `setu autoremove --plan`");
+                return Ok(());
+            }
+            let left = (plan["created"].as_u64().unwrap_or(0) + 86_400).saturating_sub(crate::disk::now_secs());
+            for e in plan["entries"].as_array().cloned().unwrap_or_default() {
+                println!("  {:<44} {}", e["run"].as_str().unwrap_or("?"), e["reason"].as_str().unwrap_or(""));
+            }
+            println!("plan {}: {} worktree(s); apply within {} with `setu autoremove --apply {}`", plan["id"].as_str().unwrap_or("?"), plan["entries"].as_array().map_or(0, Vec::len), crate::disk::human_secs(left), plan["id"].as_str().unwrap_or("?"));
+            Ok(())
+        }
+        Some("autoremove") if args.iter().any(|a| a == "--plan") => {
+            use crate::disk::human_secs;
+            let out = api::call(json!({ "cmd": "autoremove.plan" })).await?;
+            let entries = out["entries"].as_array().cloned().unwrap_or_default();
+            let kept = out["decisions"].as_array().cloned().unwrap_or_default();
+            let kept: Vec<&Value> = kept.iter().filter(|d| d["action"] == "kept").collect();
+            if !kept.is_empty() {
+                println!("kept ({}):", kept.len());
+                for d in &kept {
+                    println!("  {:<44} {}", d["run"].as_str().unwrap_or("?"), d["reason"].as_str().unwrap_or(""));
+                }
+            }
+            let unmanaged = out["unmanaged"].as_array().cloned().unwrap_or_default();
+            if !unmanaged.is_empty() {
+                println!("not managed by Setu, never removed by it ({}); `setu adopt <path>` to manage one:", unmanaged.len());
+                for u in &unmanaged {
+                    println!("  {}", u["path"].as_str().unwrap_or("?"));
+                }
+            }
+            if entries.is_empty() {
+                println!("nothing is safe to remove now; no plan saved");
+                return Ok(());
+            }
+            println!("would remove ({}):", entries.len());
+            for e in &entries {
+                println!("  {:<44} {}", e["run"].as_str().unwrap_or("?"), e["reason"].as_str().unwrap_or(""));
+            }
+            let merged = entries.iter().filter(|e| e["reason"].as_str().is_some_and(|r| r.starts_with("merged"))).count();
+            if merged < entries.len() {
+                println!(
+                    "{merged} proven merged; {} only idle past idle_after and not proven merged (clean and fully pushed, but one may still have an open pull request)",
+                    entries.len() - merged
+                );
+            }
+            println!("To keep one, `setu pin <run>` and make the plan again.");
+            let id = out["id"].as_str().unwrap_or("?");
+            let left = out["expires"].as_u64().unwrap_or(0).saturating_sub(crate::disk::now_secs());
+            let what = if entries.len() == 1 { "this worktree".to_string() } else { format!("these {} worktrees", entries.len()) };
+            println!("plan {id}: to remove {what}, run `setu autoremove --apply {id}` within {}.", human_secs(left));
+            println!("Each is re-checked first; one that changed or was used since is kept. Branches are kept and ignored files archived (`setu restore <run>`).");
+            Ok(())
+        }
+        Some("autoremove") if args.iter().any(|a| a == "--apply") => {
+            let pos = args.iter().position(|a| a == "--apply").unwrap_or(0);
+            let id = args.get(pos + 1).filter(|a| !a.starts_with('-')).ok_or_else(|| anyhow!("usage: setu autoremove --apply <id>  (the id `setu autoremove --plan` printed)"))?;
+            let out = api::call(json!({ "cmd": "autoremove.apply", "id": id })).await?;
+            for d in out["decisions"].as_array().cloned().unwrap_or_default() {
+                println!("{:<44} {:<14} {}", d["run"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"), d["reason"].as_str().unwrap_or(""));
+            }
+            println!("plan {}: removed {}", out["plan"].as_str().unwrap_or("?"), out["removed"]);
             Ok(())
         }
         Some("autoremove") => {
@@ -674,7 +743,7 @@ async fn disk(args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
-    let out = api::call(json!({ "cmd": "disk.report", "deps": flag("--deps") })).await?;
+    let out = api::call(json!({ "cmd": "disk.report", "deps": flag("--deps"), "worktrees": flag("--worktrees") })).await?;
     if flag("--json") {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -682,10 +751,16 @@ async fn disk(args: &[String]) -> Result<()> {
     let now = crate::disk::now_secs();
     let mut total: u64 = 0;
     let mut reclaim: u64 = 0;
+    let mut own: Option<(u64, usize)> = None;
     for w in out["worktrees"].as_array().cloned().unwrap_or_default() {
         let status = w["status"].as_str().unwrap_or("not run by setu");
         let stopped = w["stopped_at"].as_u64().map(|s| format!(", stopped {} ago", human_secs(now.saturating_sub(s)))).unwrap_or_default();
         println!("{}  [{status}{stopped}]", w["run"].as_str().unwrap_or("?"));
+        if let Some(p) = w["rest"]["private"].as_u64() {
+            println!("   {:<16} {:>22}  freed only by removing the worktree", "own files", human_bytes(p));
+            let (sum, n) = own.unwrap_or((0, 0));
+            own = Some((sum + p, n + 1));
+        }
         let items = w["items"].as_array().cloned().unwrap_or_default();
         let all_paths: Vec<String> = items.iter().map(|i| i["path"].as_str().unwrap_or("").to_string()).collect();
         for i in items {
@@ -724,6 +799,9 @@ async fn disk(args: &[String]) -> Result<()> {
         human_bytes(reclaim),
         human_bytes(out["free_bytes"].as_u64().unwrap_or(0))
     );
+    if let Some((sum, n)) = own {
+        println!("worktrees' own files (outside declared items): {} across {n} worktrees", human_bytes(sum));
+    }
     Ok(())
 }
 
