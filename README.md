@@ -333,6 +333,22 @@ printf '[mcp_servers.setu]\ncommand = "setu"\nargs = ["mcp"]\n' >> ~/.codex/conf
 
 In Cursor's `~/.cursor/mcp.json`: `"setu": { "command": "setu", "args": ["mcp"] }`.
 
+## Memory
+
+Many dev servers, type checks, test gates and agent sessions on one machine run out of memory long before any one of them is big. Two commands help:
+
+```bash
+setu mem                       # memory per agent session (with everything it started), git checkout and app
+setu heavy -- bun run check    # run a heavy job in a machine-wide slot
+setu heavy                     # the slots in use, and whether a second job would wait now
+```
+
+`setu heavy` lets at most `[heavy] slots` jobs run at once across every terminal and agent session (default 2). A job that would run alone always starts. A job that would run next to another waits until macOS reports normal memory pressure and at least `min_free_percent` of memory free, then starts. It prints why it waits and who holds the slots, and gives up after `wait_max`. A `setu heavy` inside a heavy job runs straight away, so a gate script that wraps its own steps does not wait on itself.
+
+Slots are locked files: the kernel releases a slot when its job exits or is killed, so nothing goes stale. A daemon a job leaves behind (an Nx daemon, a watcher) does not keep the slot. Exit codes pass through.
+
+Memory figures are physical footprint, the number Activity Monitor shows, not RSS. Each process counts once: in the agent session that started it, else in the git checkout it works in, else in its app.
+
 ## Command reference
 
 | Command | What it does |
@@ -351,6 +367,8 @@ In Cursor's `~/.cursor/mcp.json`: `"setu": { "command": "setu", "args": ["mcp"] 
 | `setu claim` / `release` / `claims` | Writer claims |
 | `setu env …` | Env layers, see [Env](#env-and-secrets) |
 | `setu disk [--worktrees] [clean [--apply]]` | Disk report and cleaning |
+| `setu mem [--all] [--json]` | Memory per agent session, git checkout and app, see [Memory](#memory) |
+| `setu heavy -- <cmd…>` / `setu heavy [--json]` | Run a heavy job in a machine-wide slot, or show the slots in use |
 | `setu recipes [ls\|show <name>]` | Recipes |
 | `setu history [run] [--kind …]` | Audit log of env, worktree, disk and auto-removal events (names only) |
 | `setu autoremove [--dry-run]` | Evaluate auto-removal now |
@@ -381,6 +399,11 @@ merged_after = "24h"       # a merged worktree must be idle this long
 idle_after = "14d"         # an unmerged one this long
 grace = "24h"              # candidates are shown this long before removal
 daily_cap = 5
+
+[heavy]
+slots = 2                  # heavy jobs that may run at once (`setu heavy`)
+min_free_percent = 30      # a second job waits for normal pressure and this much memory free
+wait_max = "1h"            # then gives up
 
 [update]
 auto = true                # once per `every`, `brew update` + `brew upgrade setu` (Homebrew installs only)

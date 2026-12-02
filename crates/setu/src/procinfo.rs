@@ -113,6 +113,11 @@ pub fn exe_name(pid: i32) -> Option<String> {
     sys::exe_name(pid)
 }
 
+/// Full executable path (`proc_pidpath`).
+pub fn exe_path(pid: i32) -> Option<String> {
+    sys::exe_path(pid)
+}
+
 /// Shells and login programs are never treated as v1 dev servers or sidecars.
 pub fn is_shell_name(n: &str) -> bool {
     matches!(n.trim_start_matches('-'), "zsh" | "bash" | "sh" | "fish" | "login")
@@ -285,14 +290,18 @@ mod sys {
         Some(super::Ident { ppid: info.pbi_ppid as i32, pgid: info.pbi_pgid as i32, start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec })
     }
 
-    pub fn exe_name(pid: i32) -> Option<String> {
+    pub fn exe_path(pid: i32) -> Option<String> {
         let mut buf = [0u8; 4096];
         // SAFETY: buf is writable for its length.
         let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
         if n <= 0 {
             return None;
         }
-        let path = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+        Some(String::from_utf8_lossy(&buf[..n as usize]).to_string())
+    }
+
+    pub fn exe_name(pid: i32) -> Option<String> {
+        let path = exe_path(pid)?;
         Some(path.rsplit('/').next().unwrap_or(&path).trim_start_matches('-').to_string())
     }
 
@@ -414,6 +423,9 @@ mod sys {
         None
     }
     pub fn ident(_pid: i32) -> Option<super::Ident> {
+        None
+    }
+    pub fn exe_path(_pid: i32) -> Option<String> {
         None
     }
     pub fn exe_name(_pid: i32) -> Option<String> {

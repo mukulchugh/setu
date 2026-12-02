@@ -30,11 +30,13 @@ pub struct GlobalConfig {
     pub stop_runs_on_exit: bool,
     /// `[update]`: keep a Homebrew-installed Setu up to date by itself.
     pub update: UpdateCfg,
+    /// `[heavy]`: machine-wide slots for `setu heavy -- <cmd>`.
+    pub heavy: HeavyCfg,
 }
 
 impl Default for GlobalConfig {
     fn default() -> Self {
-        GlobalConfig { proxy_port: None, path: None, path_captured_at: None, dns_port: 15353, auto_remove: AutoRemoveCfg::default(), stop_runs_on_exit: false, update: UpdateCfg::default() }
+        GlobalConfig { proxy_port: None, path: None, path_captured_at: None, dns_port: 15353, auto_remove: AutoRemoveCfg::default(), stop_runs_on_exit: false, update: UpdateCfg::default(), heavy: HeavyCfg::default() }
     }
 }
 
@@ -50,6 +52,26 @@ pub struct UpdateCfg {
 impl Default for UpdateCfg {
     fn default() -> Self {
         UpdateCfg { auto: true, every: "24h".into() }
+    }
+}
+
+/// `[heavy]` in `config.toml`: how many memory-heavy jobs (type checks, test gates, installs,
+/// builds) may run at once across every terminal and agent session, and when a second one may start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeavyCfg {
+    /// Jobs that may run at once.
+    pub slots: usize,
+    /// A job that would not run alone starts only while macOS reports normal memory pressure
+    /// and at least this much memory free (`kern.memorystatus_level`, the figure `memory_pressure` prints).
+    pub min_free_percent: u32,
+    /// Give up waiting after this long (`90s`, `30m`, `2h`).
+    pub wait_max: String,
+}
+
+impl Default for HeavyCfg {
+    fn default() -> Self {
+        HeavyCfg { slots: 2, min_free_percent: 30, wait_max: "1h".into() }
     }
 }
 

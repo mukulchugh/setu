@@ -20,6 +20,10 @@ setu: run every worktree's app and workers at its own local URL
   setu pin|unpin [run]            keep a run up, or let idle stop it again
   setu disk [--deps] [--worktrees] [--json]
                                      what each worktree's declared items really cost; --worktrees adds each worktree's own files
+  setu heavy -- <command...>      run a memory-heavy job (type check, test gate, install, build) in a
+                                  machine-wide slot: at most [heavy] slots at once; a second job waits
+                                  for normal memory pressure. `setu heavy` alone shows the slots in use
+  setu mem [--all] [--json]       memory per agent session (with what it started), worktree and app
   setu disk clean [--apply] [--include-unmanaged]
                                      delete regenerable items of stopped runs past policy
   setu env ls <scope> [target]    scope: global | project <name> | profile <project>/<name> | worktree <run>
@@ -167,6 +171,8 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
         Some("mcp") => crate::mcp::run().await,
         Some("app") => crate::app::main(&args[1..]),
         Some("recipes") => crate::recipes::main(&args[1..]),
+        Some("heavy") => crate::heavy::main(&args[1..]),
+        Some("mem") => crate::heavy::mem_main(&args[1..]),
         Some("x") => bail!("`setu x` helpers are gone: a proc's run command now comes from a recipe; see `setu recipes ls`, and `setu doctor` for what to put in your config"),
         Some("migrate") => crate::migrate::main(&args[1..]),
         Some("up") => {
