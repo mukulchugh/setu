@@ -50,6 +50,10 @@ struct RawWorktree {
     copy: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default)]
+    adopt: Vec<String>,
+    #[serde(default)]
+    scratch: Vec<String>,
     min_free: Option<String>,
 }
 
@@ -249,7 +253,10 @@ fn convert_worktree(r: RawWorktree) -> Result<WorktreeCfg> {
         }
     }
     let min_free = r.min_free.as_deref().map(parse_size).transpose().context("[worktree] min_free")?;
-    Ok(WorktreeCfg { base: r.base, link: r.link, copy: r.copy, exclude: r.exclude, min_free })
+    for p in r.adopt.iter().chain(r.scratch.iter()) {
+        crate::worktree::validate_path_pattern(p).context("[worktree] adopt/scratch")?;
+    }
+    Ok(WorktreeCfg { base: r.base, link: r.link, copy: r.copy, exclude: r.exclude, adopt: r.adopt, scratch: r.scratch, min_free })
 }
 
 pub(crate) fn parse_project(text: &str, file: &Path) -> Result<ProjectConfig> {
@@ -783,6 +790,11 @@ run = "bun worker {{literal}}"
         assert_eq!(c.worktree.link, ["apps/web/.env.local"]);
         assert_eq!(c.worktree.copy, ["data/seed.db"]);
         assert_eq!(c.worktree.min_free, Some(1 << 30));
+        let a = parse_project(&format!("{SAMPLE}\n[worktree]\nadopt = [\"~/Work/agents/*/task/*\"]\nscratch = [\"/tmp/check-*\"]\n"), Path::new("x.toml")).unwrap();
+        assert_eq!((a.worktree.adopt.len(), a.worktree.scratch.len()), (1, 1));
+        for bad in ["adopt = [\"rel/x\"]", "scratch = [\"/tmp/*\"]", "adopt = [\"~/*/x\"]"] {
+            assert!(parse_project(&format!("{SAMPLE}\n[worktree]\n{bad}\n"), Path::new("x.toml")).is_err(), "{bad}");
+        }
         let e = parse_project(&format!("{SAMPLE}\n[worktree]\nexclude = [\".toolcache\", \"tools/cache\"]\n"), Path::new("x.toml")).unwrap();
         assert_eq!(e.worktree.exclude, vec![".toolcache".to_string(), "tools/cache".to_string()]);
         assert_eq!(c.setup_steps.len(), 2);

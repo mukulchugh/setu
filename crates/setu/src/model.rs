@@ -55,6 +55,14 @@ pub struct WorktreeCfg {
     /// repo's `info/exclude` so they never make a worktree look dirty. `setu rm` archives them like
     /// any other ignored file, so nothing is lost.
     pub exclude: Vec<String>,
+    /// Absolute path patterns (`~` allowed, `*` and `?` within a segment). Worktrees of this repo
+    /// made outside Setu whose path matches are adopted when Setu evaluates removals, so plan,
+    /// apply and auto-removal cover them with the usual guards. Adopting changes nothing in them.
+    pub adopt: Vec<String>,
+    /// Patterns for throwaway worktrees, such as merge checks. They are adopted too, and commits on
+    /// no remote do not keep one when every such commit is a merge: a merge of pushed branches holds
+    /// no work of its own. Uncommitted changes and any other commit still keep it.
+    pub scratch: Vec<String>,
     /// Refuse `new` when the volume has less free space than this.
     pub min_free: Option<u64>,
 }

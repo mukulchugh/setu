@@ -314,6 +314,16 @@ fn merge_proof(worktree: &Path, repo: &Path, main_dir: &Path, wt_cfg: &WorktreeC
     if expected_head.is_some_and(|h| h != head) {
         return Merged::No;
     }
+    // A declared scratch worktree (a merge check) is done with once nothing but merges is on no
+    // remote: the merged branches are pushed, so the tree holds no work of its own. Needs a fresh
+    // fetch, like every other proof.
+    if fetch_ok && worktree::path_matches(&wt_cfg.scratch, worktree) {
+        if let Ok(o) = git(worktree, &["log", "--no-merges", "--format=%h", "--max-count=1", "HEAD", "--not", "--remotes", "--"], GIT_QUICK) {
+            if o.text().trim().is_empty() {
+                return Merged::Yes("scratch: every commit of its own is a merge");
+            }
+        }
+    }
     let branch = match git(worktree, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) {
         Ok(o) => o.text().trim().to_string(),
         Err(_) => return Merged::No,
@@ -1155,6 +1165,45 @@ mod tests {
         assert_eq!(audit, vec![("autoremove-removed".to_string(), it.key.clone())]);
         // The branch is kept.
         assert!(!g(&f.repo, &["rev-parse", "--verify", "refs/heads/feat/gr"]).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_merge_check_is_removable_only_while_its_unpushed_commits_are_all_merges() {
+        let mut f = fx("scratch");
+        let o = new_wt(&f, "tmp/check");
+        push_commit(&o, "a.txt");
+        // origin/main moves on; the check merges it locally, a commit that is on no remote.
+        land_on_origin_main(&f, &[&|d: &Path| {
+            fs::write(d.join("m.txt"), "m\n").unwrap();
+            g(d, &["add", "."]);
+            g(d, &["commit", "-q", "-m", "main moves"]);
+        }]);
+        g(&o.path, &["fetch", "-q", "origin"]);
+        g(&o.path, &["merge", "-q", "--no-ff", "--no-edit", "origin/main"]);
+        let p = policy();
+        // Not declared scratch: the merge commit is unpushed, so it is kept.
+        let it = item(&f, &o, Some(2 * DAY));
+        let mut st = AutoState::default();
+        let (d, _) = run(&f, std::slice::from_ref(&it), &p, &mut st, T0, "d", &no_gh, false);
+        assert!(st.candidates.is_empty() && d.iter().any(|x| x.reason.contains("[unpushed]")), "{d:?}");
+        // Declared scratch: only a merge is unpushed, so it is a candidate, then removed through rm.
+        f.cfg.worktree.scratch = vec![o.path.display().to_string()];
+        let it = item(&f, &o, Some(2 * DAY));
+        let (d, _) = run(&f, std::slice::from_ref(&it), &p, &mut st, T0, "d", &no_gh, false);
+        assert_eq!(d[0].action, "candidate-added", "{d:?}");
+        assert!(d[0].reason.contains("scratch: every commit of its own is a merge"), "{d:?}");
+        // A commit of its own (not a merge) appears before the grace ends: kept, candidacy cleared.
+        fs::write(o.path.join("work.txt"), "w\n").unwrap();
+        g(&o.path, &["add", "work.txt"]);
+        g(&o.path, &["commit", "-q", "-m", "real work"]);
+        let (d, _) = run(&f, std::slice::from_ref(&it), &p, &mut st, T0 + p.grace, "d", &no_gh, false);
+        assert!(o.path.is_dir() && st.candidates.is_empty(), "{d:?}");
+        // Undo it: back to merges only, and the removal goes through.
+        g(&o.path, &["reset", "-q", "--hard", "HEAD~1"]);
+        run(&f, std::slice::from_ref(&it), &p, &mut st, T0 + p.grace, "d", &no_gh, false);
+        let (d, _) = run(&f, std::slice::from_ref(&it), &p, &mut st, T0 + 2 * p.grace, "d", &no_gh, false);
+        assert_eq!(d[0].action, "removed", "{d:?}");
+        assert!(!o.path.exists());
     }
 
     fn merged_candidate(tag: &str, branch: &str) -> (Fx, NewOutcome, Item, AutoState) {

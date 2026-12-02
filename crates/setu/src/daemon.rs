@@ -1961,6 +1961,32 @@ impl Daemon {
         self.describe_async(&k).await
     }
 
+    /// Register the repo's worktrees made outside Setu whose path matches `[worktree] adopt` or
+    /// `scratch`. Nothing in them changes (no links, no install); they count as idle from now.
+    /// Returns the adopted run keys. Blocking (runs `git worktree list`).
+    pub fn adopt_declared(&self, cfgs: &[ProjectConfig]) -> Vec<String> {
+        let wanted: Vec<&ProjectConfig> = cfgs.iter().filter(|c| !c.worktree.adopt.is_empty() || !c.worktree.scratch.is_empty()).collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let registered: BTreeSet<PathBuf> = self.lock().state.runs.values().map(|r| r.spec.worktree.clone()).collect();
+        let mut out = Vec::new();
+        for (project, path) in autoremove::unmanaged(cfgs, &registered) {
+            let Some(cfg) = wanted.iter().find(|c| c.project == project) else { continue };
+            if !worktree::path_matches(&cfg.worktree.adopt, &path) && !worktree::path_matches(&cfg.worktree.scratch, &path) {
+                continue;
+            }
+            match worktree::adopt_check(cfg, &path).and_then(|(wt, run)| self.register(cfg, &wt, &run).map(|(k, _)| (k, wt))) {
+                Ok((k, wt)) => {
+                    worktree::audit("system", None, "adopt", &k, json!({ "path": wt, "declared": true }));
+                    out.push(k);
+                }
+                Err(e) => eprintln!("setu: could not adopt {}: {e:#}", path.display()),
+            }
+        }
+        out
+    }
+
     /// `setu forget`: unregister a run and release its lease. The worktree's files are never touched.
     /// Refused while the run is up (or mid-setup/stop), has recorded processes, or has a live claim.
     pub async fn worktree_forget(self: &Arc<Self>, actor: &str, client: Option<&str>, wanted: &str) -> Result<Value> {
@@ -2704,6 +2730,13 @@ pub async fn run() -> Result<i32> {
             _ = tick.tick() => daemon.sweep().await,
             _ = disk_tick.tick() => {
                 daemon.prune_redaction_history().await;
+                let d = daemon.clone();
+                let adopted = tokio::task::spawn_blocking(move || config::load_all().map(|c| d.adopt_declared(&c))).await;
+                match adopted {
+                    Ok(Ok(v)) if !v.is_empty() => eprintln!("setu: adopted {} worktree(s) under [worktree] adopt/scratch: {}", v.len(), v.join(", ")),
+                    Ok(Err(e)) => eprintln!("setu: adopting declared worktrees failed: {e:#}"),
+                    _ => {}
+                }
                 match daemon.disk_clean(true, false).await {
                     Ok(v) if v["items"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("setu: auto disk clean: {v}"),
                     Err(e) => eprintln!("setu: auto disk clean failed: {e:#}"),
@@ -4356,6 +4389,55 @@ while True:
         assert_eq!(l["off"], true);
         assert!(l["text"].as_str().unwrap().contains("is off"), "{l}");
         f.d.stop(&f.k, RunStatus::Stopped).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn declared_raw_worktrees_are_adopted_once_and_others_are_left_alone() {
+        let sb = sandbox();
+        let root = sb.dir.canonicalize().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git").current_dir(dir).args(["-c", "user.email=e@e", "-c", "user.name=e", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&root, &["init", "-q", "--bare", "-b", "main", "tp.git"]);
+        git(&root, &["init", "-q", "-b", "main", "seed"]);
+        std::fs::write(root.join("seed/a"), "a").unwrap();
+        std::fs::write(root.join("seed/.gitignore"), "out/\n").unwrap();
+        git(&root.join("seed"), &["add", "a", ".gitignore"]);
+        git(&root.join("seed"), &["commit", "-q", "-m", "a"]);
+        git(&root.join("seed"), &["push", "-q", &root.join("tp.git").display().to_string(), "main"]);
+        let repo = root.join("tp.git");
+        let (check, other) = (root.join("checks/check-1"), root.join("elsewhere/y"));
+        git(&repo, &["worktree", "add", "-q", "-b", "c1", &check.display().to_string(), "main"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "y", &other.display().to_string(), "main"]);
+        std::fs::create_dir_all(paths::projects_dir()).unwrap();
+        let toml = format!("project = \"tp\"\nrepo = '{}'\ndomain = \"tp.local\"\n[worktree]\nscratch = ['{}/checks/check-*']\n[[disk.item]]\nname = 'out'\nkind = 'output'\npaths = ['out']\nclean_after = '1h'\n", repo.display(), root.display());
+        std::fs::create_dir_all(check.join("out")).unwrap();
+        std::fs::write(check.join("out/x"), "x").unwrap();
+        std::fs::write(paths::projects_dir().join("tp.toml"), toml).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let d = Daemon::new(tx).unwrap();
+        let cfgs = config::load_all().unwrap();
+        let adopted = d.adopt_declared(&cfgs);
+        assert_eq!(adopted.len(), 1, "{adopted:?}");
+        let rec = d.lock().state.runs[&adopted[0]].clone();
+        assert_eq!(rec.spec.worktree, check);
+        // Counted as idle from now, never from file times.
+        assert!(rec.stopped_at.is_some_and(|t| crate::disk::now_secs() - t < 60));
+        // Nothing changed inside it, and the undeclared worktree stays unmanaged.
+        assert!(std::fs::read_dir(&check).unwrap().filter_map(|e| e.ok()).all(|e| ["a", ".git", ".gitignore", "out"].contains(&e.file_name().to_str().unwrap_or(""))));
+        // The disk clean that follows in the same tick leaves its items alone: idle time starts now.
+        let cleaned = d.disk_clean(true, false).await.unwrap();
+        assert!(cleaned["items"].as_array().unwrap().is_empty(), "{cleaned}");
+        assert!(check.join("out/x").exists());
+        // Control: once it has been idle past the policy, the same clean removes the item.
+        d.lock().state.runs.get_mut(&adopted[0]).unwrap().stopped_at = Some(crate::disk::now_secs() - 7200);
+        d.disk_clean(true, false).await.unwrap();
+        assert!(!check.join("out").exists());
+        assert!(!d.lock().state.runs.values().any(|r| r.spec.worktree == other));
+        // Idempotent.
+        assert!(d.adopt_declared(&cfgs).is_empty());
+        drop(sb);
     }
 
     #[tokio::test(flavor = "current_thread")]

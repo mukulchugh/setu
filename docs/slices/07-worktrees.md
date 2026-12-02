@@ -80,6 +80,8 @@ Hourly removal stays off on a machine whose owner wants every cleanup reported f
 
 `[worktree] exclude` names untracked tool output (an agent or editor cache) that should never count as local changes. Setu appends the paths to the repo's `info/exclude` (on `new`, adopt and every evaluation), so `rm` archives them with the other ignored files. On one machine in Nov 2026, 22 of 147 skipped worktrees were dirty only because of such a cache.
 
+`[worktree] adopt` and `scratch` take absolute path patterns. At the hourly maintenance tick (and at daemon start), unmanaged worktrees of the repo whose path matches are registered like `setu adopt`, without linking files. Registration records `stopped_at`, so age counts from adoption, never from file times. `scratch` adds one proof to `merge_proof`: with a fresh fetch, a declared scratch worktree whose commits on no remote are all merges (`git log --no-merges HEAD --not --remotes` is empty) counts as merged. Every removal path re-checks it, like any other merge proof. On one machine on 2 Dec 2026, 18 worktrees of one repo were unmanaged (agent task folders, agent worktrees, merge checks in `/tmp`), and merge-check leftovers held about 13 GB.
+
 An evaluation fetches each repo once, not once per worktree: all worktrees share the repo's refs.
 
 ## Verification

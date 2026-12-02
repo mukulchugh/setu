@@ -134,6 +134,8 @@ base     = "origin/staging"               # base for `setu new` (default: origin
 link     = ["apps/web/.env.local"]        # symlinked from main into every worktree
 copy     = ["config/local.json"]          # ignored files copied from main on `setu new`
 exclude  = [".toolcache"]                 # untracked tool output that never counts as unsaved work
+adopt    = ["~/scratch/agents/*/task/*"]   # worktrees made outside Setu here are adopted, so cleanup covers them
+scratch  = ["/tmp/merge-check-*"]        # throwaway merge checks: unpushed merges alone do not keep one
 min_free = "10GiB"                        # refuse `setu new` below this much free disk
 
 [[setup.step]]                            # run once by `setu new`; replaces the automatic install
@@ -161,6 +163,12 @@ Every proc also gets `PORT` (its `web` port), `SETU_PROJECT`, `SETU_RUN` and `SE
 **Shared env files.** `[worktree] link` makes Setu symlink each listed file from `main` into every worktree. It does this on `setu new`, on adopt, and before every start, but only where the file is missing; an existing file is never replaced. This is the usual way to share one `.env.local`.
 
 **Tool caches.** An editor or agent tool that drops an untracked cache file into every worktree makes each one look like it has local changes, so neither `setu rm` nor auto-removal will touch it. List such paths in `[worktree] exclude`: Setu adds them to the repo's `info/exclude`, so git ignores them, and `setu rm` archives them with the other ignored files.
+
+**Worktrees made outside Setu.** Agents and scripts often run `git worktree add` themselves: task folders, review checkouts, merge checks in `/tmp`. Setu lists them under "unmanaged" in a plan and never touches them. Name where they live in `[worktree] adopt` and Setu adopts them at its hourly check. Adopting changes nothing inside them, and they count as idle from that moment. From then on, disk clean and `setu autoremove --plan`/`--apply` cover them with the usual guards: uncommitted changes, unpushed commits, processes inside and claims all still keep a worktree.
+
+Patterns are absolute paths (`~/` allowed) with `*` and `?` inside a segment. The first segment must be literal, and a bare `*` segment needs two literal segments before it, so `/tmp/*` or `~/*/x` are refused.
+
+**Scratch worktrees.** A merge check merges pushed branches into a local commit that is never pushed, so the unpushed guard would keep it forever. Name such paths in `[worktree] scratch`. They are adopted too, and once every commit on no remote is a merge, the worktree counts as done with, like a merged branch. Any commit of its own, or any uncommitted change, still keeps it.
 
 ## Recipes
 
