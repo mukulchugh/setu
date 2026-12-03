@@ -2382,7 +2382,7 @@ pub(crate) mod tests {
         // a crash after the statements but before the commit: nothing changed, the record still says DropState
         let crashy = Host { fail_commit: true, ..Default::default() };
         let e = do_rm(&f, "feat-t", &o.path, false, &crashy).unwrap_err();
-        assert!(e.to_string().contains("simulated crash before commit"));
+        assert!(e.to_string().contains("simulated crash before commit"), "{e:#}");
         assert_eq!(rows(&f, "app/feat-t"), (1, 1, 1), "run, lease and claim survive a rolled-back teardown");
         let rec = load_op(&f.ops, "app/feat-t").unwrap().unwrap();
         assert_eq!(rec.step, Step::DropState);

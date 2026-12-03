@@ -33,6 +33,27 @@ const LOG_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 500;
 /// Only this much of a log file's end is read for `logs`.
 const LOG_TAIL_BYTES: u64 = 512 * 1024;
+const LOG_FOLLOW_BYTES: usize = 256 * 1024;
+const LOG_FOLLOW_FILES: usize = 64;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogPosition {
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    rotation: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogCursor {
+    version: u32,
+    run: String,
+    proc: Option<String>,
+    files: BTreeMap<String, LogPosition>,
+    next: usize,
+}
 
 pub struct Daemon {
     inner: Mutex<Inner>,
@@ -1646,6 +1667,101 @@ impl Daemon {
         Ok(json!({ "run": k, "lines": text.lines().count(), "text": text }))
     }
 
+    /// Follow complete log lines using validated byte positions, never content deduplication.
+    /// Rotation/replacement/truncation produces an explicit gap event; overwritten bytes cannot
+    /// be reconstructed by this endpoint. Ordinary append bursts drain in bounded `more` batches.
+    pub fn logs_follow(&self, wanted: &str, proc: Option<&str>, previous: Option<Value>) -> Result<Value> {
+        let k = self.resolve(wanted)?;
+        if !self.lock().state.runs.contains_key(&k) { bail!("unknown run {k}"); }
+        if proc.is_some_and(|p| !valid_log_name(p)) { bail!("bad proc name"); }
+        let mut cursor = match previous {
+            Some(value) => {
+                let c: LogCursor = serde_json::from_value(value).map_err(|_| anyhow!("invalid log follow cursor"))?;
+                if c.version != 1 || c.run != k || c.proc.as_deref() != proc || c.files.len() > LOG_FOLLOW_FILES || c.files.keys().any(|p| !valid_log_name(p)) {
+                    bail!("log cursor does not match this run and proc selection");
+                }
+                c
+            }
+            None => LogCursor { version: 1, run: k.clone(), proc: proc.map(str::to_owned), files: BTreeMap::new(), next: 0 },
+        };
+        // Re-prove all current AND historical redaction on every response, including empty polls.
+        let secrets = self.redaction_set(&k)?;
+        if secrets.iter().any(|(_, value)| value.contains('\n')) {
+            bail!("log follow cannot safely stream multiline secret values; no log output was delivered");
+        }
+        let dir = paths::logs_dir().join(&k);
+        if let Some(p) = proc {
+            let off = self.lock().state.runs.get(&k).is_some_and(|r| r.spec.procs.iter().any(|x| x.name == p && !x.autostart) && !r.procs.iter().any(|x| x.name == p));
+            if off && !dir.join(format!("{p}.log")).exists() {
+                return Ok(json!({ "run": k, "text": format!("{p} is off (on-demand); start it with `setu start {k} {p}`\n"), "off": true, "cursor": cursor, "more": false, "events": [] }));
+            }
+        }
+        let mut names = match proc {
+            Some(p) => vec![p.to_string()],
+            None => match std::fs::read_dir(&dir) {
+                Ok(entries) => {
+                    let mut found = Vec::new();
+                    for entry in entries {
+                        let entry = entry.context("enumerating proc logs")?;
+                        if let Some(name) = entry.file_name().to_str().and_then(|s| s.strip_suffix(".log")).filter(|s| valid_log_name(s)) { found.push(name.to_string()); }
+                    }
+                    found
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e).context("reading log directory"),
+            },
+        };
+        names.sort();
+        if names.len() > LOG_FOLLOW_FILES { bail!("too many proc logs for one follow stream; select one proc"); }
+        let mut events = Vec::new();
+        let present: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        cursor.files.retain(|name, _| {
+            if present.contains(name.as_str()) { true } else {
+                events.push(format!("{name}: log removed; unread bytes may be unavailable")); false
+            }
+        });
+        if names.is_empty() {
+            return Ok(json!({ "run": k, "text": "", "cursor": cursor, "more": false, "events": events }));
+        }
+        let start = cursor.next % names.len();
+        names.rotate_left(start);
+        let mut budget = LOG_FOLLOW_BYTES;
+        let mut more = false;
+        let mut output = Vec::new();
+        let mut visited = 0;
+        let multi = proc.is_none() && names.len() > 1;
+        for name in &names {
+            if budget == 0 { more = true; break; }
+            let path = dir.join(format!("{name}.log"));
+            match follow_log_batch(&path, cursor.files.get(name), budget) {
+                Ok(batch) => {
+                    budget = budget.saturating_sub(batch.read);
+                    more |= batch.more;
+                    if let Some(event) = batch.event { events.push(format!("{name}: {event}")); }
+                    let text = redact(&String::from_utf8_lossy(&batch.bytes), &secrets);
+                    if multi { output.extend(text.lines().map(|line| format!("[{name}] {line}\n"))); }
+                    else { output.push(text); }
+                    if let Some(position) = batch.position { cursor.files.insert(name.clone(), position); }
+                    else {
+                        // The next line does not fit the remaining shared budget. Keep its
+                        // old cursor (or leave it uninitialized) and retry this file first.
+                        more = true;
+                        break;
+                    }
+                }
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+                    if cursor.files.remove(name).is_some() { events.push(format!("{name}: log removed; waiting for replacement")); }
+                }
+                Err(e) => return Err(e),
+            }
+            visited += 1;
+        }
+        cursor.next = (start + visited) % names.len();
+        let text = output.concat();
+        if text.len() > 2 * 1024 * 1024 { bail!("redacted follow response exceeds the bounded reply limit; select one proc"); }
+        Ok(json!({ "run": k, "text": text, "cursor": cursor, "more": more, "events": events }))
+    }
+
     /// Every secret value that must never leave in a log: values flagged secret in any layer,
     /// the effective env values whose name looks secret (config `[env]` included), and values
     /// that were secret before (rotated or removed). Anything unreadable fails the call: log
@@ -2346,6 +2462,77 @@ fn tail_lines(path: &Path, n: usize) -> Result<Vec<String>> {
     }
     let skip = lines.len().saturating_sub(n);
     Ok(lines[skip..].iter().map(|l| l.to_string()).collect())
+}
+
+fn valid_log_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+struct FollowLogBatch {
+    position: Option<LogPosition>,
+    bytes: Vec<u8>,
+    read: usize,
+    more: bool,
+    event: Option<&'static str>,
+}
+
+fn log_rotation_stamp(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut p = path.as_os_str().to_owned(); p.push(".rot");
+    let m = std::fs::metadata(PathBuf::from(p)).ok()?;
+    Some(format!("{}:{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+fn follow_log_batch(path: &Path, previous: Option<&LogPosition>, budget: usize) -> Result<FollowLogBatch> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let mut file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    let rotation = log_rotation_stamp(path);
+    let mut event = None;
+    let initial = previous.is_none();
+    let offset = match previous {
+        Some(p) if p.dev != before.dev() || p.ino != before.ino() || p.rotation != rotation => {
+            event = Some("log rotated or replaced; stream reset, overwritten unread bytes may be unavailable"); 0
+        }
+        Some(p) if p.offset > before.len() => {
+            event = Some("log truncated; stream reset, overwritten unread bytes may be unavailable"); 0
+        }
+        Some(p) => p.offset,
+        None => before.len().saturating_sub(budget as u64),
+    };
+    if !initial && offset > 0 {
+        file.seek(SeekFrom::Start(offset - 1))?;
+        let mut byte = [0]; file.read_exact(&mut byte)?;
+        if byte[0] != b'\n' { bail!("log cursor is not at a complete line boundary; restart follow after truncation"); }
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(before.len().saturating_sub(offset).min(budget as u64)).read_to_end(&mut bytes)?;
+    let read = bytes.len();
+    let after = file.metadata()?;
+    let rotation_after = log_rotation_stamp(path);
+    if after.dev() != before.dev() || after.ino() != before.ino() || after.len() < offset + read as u64 || rotation_after != rotation {
+        return Ok(FollowLogBatch { position: Some(LogPosition { dev: after.dev(), ino: after.ino(), offset: 0, rotation: rotation_after }), bytes: Vec::new(), read,
+            more: true, event: Some("log changed during read; stream reset, overwritten unread bytes may be unavailable") });
+    }
+    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if complete == 0 && read == budget {
+        if budget < LOG_FOLLOW_BYTES {
+            return Ok(FollowLogBatch { position: None, bytes: Vec::new(), read, more: true, event: None });
+        }
+        bail!("log line exceeds the bounded follow limit; no partial line was delivered");
+    }
+    let mut start = 0;
+    if initial {
+        // A tail seek can begin inside a line/secret: discard that entire line before delivery.
+        if offset > 0 { start = bytes.iter().position(|b| *b == b'\n').map_or(complete, |i| i + 1); }
+        let ends: Vec<usize> = bytes[start..complete].iter().enumerate().filter_map(|(i, b)| (*b == b'\n').then_some(start + i + 1)).collect();
+        if ends.len() > 100 { start = ends[ends.len() - 101]; }
+    }
+    let next = offset + complete as u64;
+    let more = offset + (read as u64) < before.len();
+    Ok(FollowLogBatch { position: Some(LogPosition { dev: before.dev(), ino: before.ino(), offset: next, rotation }), bytes: bytes[start..complete].to_vec(), read, more, event })
 }
 
 /// Replace every occurrence of each secret value with `[redacted:NAME]`. Only empty values are
@@ -3122,6 +3309,95 @@ mod tests {
         std::fs::write(&sp, "API_TOKEN = CANARY-LINE-{X}\n").unwrap();
         let e = f.d.env_effective("r").unwrap_err();
         assert!(!format!("{e:#}").contains("CANARY"), "{e:#}");
+    }
+
+    #[test]
+    fn logs_follow_preserves_repetitions_bursts_and_complete_secret_lines() {
+        use std::io::Write;
+        let f = fixture(&[], "");
+        let dir = paths::logs_dir().join(&f.k);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("web.log");
+        std::fs::write(&path, "same\n".repeat(100)).unwrap();
+        let first = f.d.logs_follow(&f.k, Some("web"), None).unwrap();
+        assert_eq!(first["text"].as_str().unwrap().lines().count(), 100);
+        let mut cursor = first["cursor"].clone();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"same\n").unwrap();
+        for i in 0..50_000 { writeln!(file, "burst-{i:05}").unwrap(); }
+        file.flush().unwrap();
+        let mut delivered = Vec::new();
+        let mut batches = 0;
+        loop {
+            let out = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+            delivered.extend(out["text"].as_str().unwrap().lines().map(str::to_owned));
+            cursor = out["cursor"].clone();
+            batches += 1;
+            assert!(batches < 10);
+            if out["more"] != true { break; }
+        }
+        assert!(batches > 1, "large bursts must be bounded and immediately drainable");
+        assert_eq!(delivered.len(), 50_001);
+        assert_eq!(delivered[0], "same");
+        assert_eq!(delivered[50_000], "burst-49999");
+        env::write_var(&env::Scope::Project("tp".into()), "API_TOKEN", "SECRET-STREAM-CANARY", Some(true)).unwrap();
+        file.write_all(b"SECRET-").unwrap(); file.flush().unwrap();
+        let partial = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+        assert_eq!(partial["text"], "");
+        cursor = partial["cursor"].clone();
+        file.write_all(b"STREAM-CANARY\n").unwrap(); file.flush().unwrap();
+        let complete = f.d.logs_follow(&f.k, Some("web"), Some(cursor.clone())).unwrap();
+        assert_eq!(complete["text"], "[redacted:API_TOKEN]\n");
+        cursor["files"]["web"]["offset"] = json!(1);
+        assert!(f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap_err().to_string().contains("line boundary"));
+        env::write_var(&env::Scope::Project("tp".into()), "API_TOKEN", "MULTILINE\nSECRET-CANARY", Some(true)).unwrap();
+        assert!(f.d.logs_follow(&f.k, Some("web"), None).unwrap_err().to_string().contains("multiline"));
+    }
+
+    #[test]
+    fn logs_follow_reports_rotation_truncation_and_refuses_unsafe_redaction() {
+        let f = fixture(&[], "");
+        let dir = paths::logs_dir().join(&f.k);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("web.log");
+        std::fs::write(&path, "before\n").unwrap();
+        let first = f.d.logs_follow(&f.k, Some("web"), None).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let truncated = f.d.logs_follow(&f.k, Some("web"), Some(first["cursor"].clone())).unwrap();
+        assert!(truncated["events"][0].as_str().unwrap().contains("truncated"));
+        std::fs::write(&path, "after\n").unwrap();
+        let after = f.d.logs_follow(&f.k, Some("web"), Some(truncated["cursor"].clone())).unwrap();
+        assert_eq!(after["text"], "after\n");
+        supervisor::rotate_log(&path, 1).unwrap();
+        let rotated = f.d.logs_follow(&f.k, Some("web"), Some(after["cursor"].clone())).unwrap();
+        assert!(rotated["events"][0].as_str().unwrap().contains("rotated"));
+        let (_, secret_path) = env::Scope::Project("tp".into()).paths();
+        std::fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+        std::fs::write(secret_path, "TOKEN = invalid-secret-TOML\n").unwrap();
+        let error = f.d.logs_follow(&f.k, Some("web"), Some(rotated["cursor"].clone())).unwrap_err();
+        assert!(!format!("{error:#}").contains("invalid-secret-TOML"));
+        assert!(format!("{error:#}").contains("could not be read"));
+    }
+
+    #[test]
+    fn logs_follow_defers_a_line_that_only_exceeds_the_remaining_shared_budget() {
+        use std::io::Write;
+        let f = fixture(&[], "");
+        let dir = paths::logs_dir().join(&f.k);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b"] { std::fs::write(dir.join(format!("{name}.log")), "before\n").unwrap(); }
+        let first = f.d.logs_follow(&f.k, None, None).unwrap();
+        let mut a = std::fs::OpenOptions::new().append(true).open(dir.join("a.log")).unwrap();
+        a.write_all("a".repeat(LOG_FOLLOW_BYTES - 9).as_bytes()).unwrap();
+        a.write_all(b"\n").unwrap(); a.flush().unwrap();
+        let mut b = std::fs::OpenOptions::new().append(true).open(dir.join("b.log")).unwrap();
+        b.write_all(format!("{}\n", "b".repeat(128)).as_bytes()).unwrap(); b.flush().unwrap();
+        let partial = f.d.logs_follow(&f.k, None, Some(first["cursor"].clone())).unwrap();
+        assert_eq!(partial["more"], true);
+        assert_eq!(partial["cursor"]["files"]["b"]["offset"], 7);
+        let drained = f.d.logs_follow(&f.k, None, Some(partial["cursor"].clone())).unwrap();
+        assert!(drained["text"].as_str().unwrap().contains(&format!("[b] {}\n", "b".repeat(128))));
+        assert_eq!(drained["more"], false);
     }
 
     #[tokio::test(flavor = "current_thread")]

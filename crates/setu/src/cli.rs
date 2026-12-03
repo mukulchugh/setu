@@ -554,18 +554,27 @@ async fn logs(args: &[String]) -> Result<()> {
     let rest: Vec<&String> = args.iter().filter(|a| *a != "-f").collect();
     if rest.len() > 2 { bail!("usage: setu logs [run] [proc] [-f]"); }
     let key = api::call(with_cmd("resolve", target(rest.first().copied())?)).await?;
-    let req = json!({ "cmd": "logs", "run": key, "proc": rest.get(1), "lines": 100 });
-    let mut previous: Vec<String> = Vec::new();
+    if !follow {
+        let out = api::call(json!({ "cmd": "logs", "run": key, "proc": rest.get(1), "lines": 100 })).await?;
+        println!("{}", out["text"].as_str().unwrap_or(""));
+        return Ok(());
+    }
+    let mut cursor = Value::Null;
     loop {
-        // The daemon reads current AND historical secrets and refuses unreadable layers.
-        // Never fall back to raw files, including when the daemon goes away during follow.
-        let out = api::call(req.clone()).await?;
-        let lines: Vec<String> = out["text"].as_str().unwrap_or("").lines().map(str::to_owned).collect();
-        let overlap = (0..=previous.len().min(lines.len())).rev()
-            .find(|n| previous[previous.len() - n..] == lines[..*n]).unwrap_or(0);
-        for line in &lines[overlap..] { println!("{line}"); }
-        if !follow || out["off"] == true { return Ok(()); }
-        previous = lines;
+        // Byte cursors preserve repeated lines and drain bursts without raw-file fallback.
+        // Every response re-proves current and historical redaction in the daemon.
+        let request = json!({ "cmd": "logs.follow", "run": key, "proc": rest.get(1), "cursor": cursor });
+        let out = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            out = api::call(request) => out?,
+        };
+        for event in out["events"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            eprintln!("setu logs: {event}");
+        }
+        print!("{}", out["text"].as_str().unwrap_or(""));
+        if out["off"] == true { return Ok(()); }
+        cursor = out["cursor"].clone();
+        if out["more"] == true { continue; }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}

@@ -65,11 +65,38 @@ pub fn list(kind: u32, arg: i32) -> Vec<i32> {
     })).collect()
 }
 
+fn proc_mount_coverage(mountinfo: &str) -> Result<(), String> {
+    let mut found = false;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else { return Err("cannot parse procfs mount evidence".into()) };
+        let fields: Vec<_> = before.split_whitespace().collect();
+        if fields.get(4) != Some(&"/proc") { continue; }
+        let fs: Vec<_> = after.split_whitespace().collect();
+        if fs.first() != Some(&"proc") || fields.get(3) != Some(&"/") { return Err("/proc is not a complete procfs root".into()); }
+        let options = fields.get(5).into_iter().chain(fs.get(2)).flat_map(|s| s.split(','));
+        for option in options {
+            if let Some(value) = option.strip_prefix("hidepid=") {
+                if value != "0" { return Err(format!("procfs filters process visibility ({option}); cleanup requires unfiltered evidence")); }
+            }
+        }
+        found = true;
+    }
+    if !found { return Err("cannot establish procfs mount visibility; cleanup is unavailable".into()); }
+    Ok(())
+}
+
 /// Strict active-use proof. Permission errors and unreadable live processes are unknown,
 /// not an empty list. Namespace visibility is a documented scope, not host-wide isolation.
 pub(super) fn checked_cwds(root: &Path, dir: &Path) -> Result<Vec<i32>, String> {
-    if root == Path::new("/proc") && std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft")) {
-        return Err("WSL cannot prove Windows-host process use; keep files until the Windows active-use adapter is qualified".into());
+    if root == Path::new("/proc") {
+        let mounts = std::fs::read_to_string(root.join("self/mountinfo")).map_err(|_| "cannot read procfs mount visibility".to_string())?;
+        proc_mount_coverage(&mounts)?;
+        let self_pid = std::fs::read_link(root.join("self")).ok().and_then(|p| p.to_str()?.parse::<u32>().ok());
+        if self_pid != Some(std::process::id()) { return Err("procfs PID view differs from the current PID namespace; cleanup is unavailable".into()); }
+        let release = std::fs::read_to_string(root.join("sys/kernel/osrelease")).map_err(|_| "cannot establish the Linux/WSL process boundary; keeping files".to_string())?;
+        if release.to_ascii_lowercase().contains("microsoft") {
+            return Err("WSL cannot prove Windows-host process use; keep files until the Windows active-use adapter is qualified".into());
+        }
     }
     let dir = dir.canonicalize().map_err(|_| "cannot resolve the worktree for process inspection".to_string())?;
     let mut found = Vec::new();
@@ -147,5 +174,17 @@ mod tests {
         assert_eq!(checked_cwds(&root, &root).unwrap(), vec![123]);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(checked_cwds(&root, Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn filtered_or_unidentified_proc_mount_never_proves_empty_coverage() {
+        let normal = "12 1 0:9 / /proc rw,nosuid,nodev,noexec - proc proc rw\n";
+        assert!(proc_mount_coverage(normal).is_ok());
+        for hide in ["1", "2", "4", "invisible", "ptraceable"] {
+            let filtered = normal.replace("proc proc rw", &format!("proc proc rw,hidepid={hide}"));
+            assert!(proc_mount_coverage(&filtered).unwrap_err().contains("filters process visibility"));
+        }
+        assert!(proc_mount_coverage("").is_err());
+        assert!(proc_mount_coverage(&normal.replace("/ /proc", "/123 /proc")).is_err());
     }
 }

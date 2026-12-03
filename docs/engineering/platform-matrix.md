@@ -1,7 +1,8 @@
 # Platform outcomes and verification plan
 
 Updated 2026-12-03. Target: equivalent user outcomes across platforms, not merely compiling
-one Rust binary. This session verifies one managed Linux x86_64 container only. It cannot
+one Rust binary. This session verifies the restricted managed Linux x86_64 host and a supported local
+rootless Ubuntu 24.04 private PID/workspace scope. It cannot
 establish macOS, Windows, WSL, other Linux distributions, or Desktop parity.
 
 Legend: **V** observed in this container; **I** implementation exists, other environment
@@ -21,26 +22,26 @@ as equivalent functionality. All Linux evidence is scoped to its visible namespa
 | Port leases, routed HTTP, aliases | D/N | I/N | I/N | V: loopback + Host header; aliases implemented, not all tested | G: build/runtime adapters | I/N |
 | Local domain resolution, DNS setup | D: resolver + DNS, N | G: resolver integration; direct URL fallback | G: explicit DNS/Host fallback | C: no DNS installation; direct/Host fallback V | G: resolver integration | G/N: Windows/WSL boundary unqualified |
 | External-device access / preview | operator forwarding; N | operator forwarding; N | operator forwarding; N | provider forwarding required, N | G/N | N: forwarding boundary |
-| Ordinary clone and bare Git workflows | I/N: shared code changed | I/N | I/N | V: two normal clones; bare legacy tests retain safety blockers | G: build + path/process adapters | I/N: filesystem semantics need tests |
+| Ordinary clone and bare Git workflows | I/N: shared code changed | I/N | I/N | V: two normal clones; private-scope bare/cursor/cap CLI passed | G: build + path/process adapters | I/N: filesystem semantics need tests |
 | Create/list/adopt/path, protected main | I/N | I/N | I/N | V: create/list/path; adopt implementation, qualification incomplete | G | I/N |
 | Repo commands / setup / install / recipes | I/N | I/N | I/N | V: explicit setup/proc commands; legacy recipe tests; no new recipe auto-trust | G | I/N |
 | Portable schema, local overrides | I/N | I/N | I/N | V: explicit schema-1 snapshot import | G | I/N |
 | Automatic following / trust revocation | G: proposal only | G | G | G: snapshot remains fixed until explicit re-import | G | G |
 | Runtime env, profiles, secret redaction | D/local files, N | I/N | I/N | V: local secrets, API/CLI normal+follow redaction, no DB values; full profile tests separate | G: ACL + transport + process adapters | I/N: local permissions/interop need qualification |
 | Secrets at rest | private files; no encrypted-vault claim | private files, N | private files, N | V: private local layers/raw logs; ephemeral lifetime | G: ACL/vault decisions | N: Windows-readable mounts not qualified |
-| Logs / history / audit | I/N: CLI log path changed | I/N | I/N | V: redacted API logs; history implemented; lossless follow still gap | G | I/N |
+| Logs / history / audit | I/N: CLI log path changed | I/N | I/N | V: redacted API logs, repeated/burst append-follow and legacy history; rotation/rewrite gaps explicit | G | I/N |
 | Owned PID/group/cwd/start-time safety | D: libproc, N | I: /proc, N | I: /proc, N | V: real identities/listeners/groups; coverage restrictions explicit | G: process/Job Object adapter | C: cannot inspect Windows host processes |
 | External server / sidecar adoption | D/N | I/N | I/N | I: tests partly qualified, namespace ownership differs | G | N: mixed host/guest ownership |
 | Writer claims / release / stale identity | D/N | I/N | I/N | V: live claim and release; PID incarnation tests | G: identity + ACL/transport | I/N; no cross-host lock claim |
 | Heavy cap, live resize, waiting jobs | I/N | I/N | I/N | V: file locks scoped to shared state root | G: lock + child lifecycle adapter | I/N |
 | Memory admission / memory attribution | D: sysctl/physical footprint, N | I: cgroup v2 + host/RSS, N | I: same | V: actual visible 16-GiB limit; RSS, not physical footprint | G: system/Job Object limits | C/N: v2 evidence conditional; host pressure not equivalent |
 | Disk measurement / declared-item preview | D: APFS private size, N | I: allocated blocks, N | I: same | V: preview; allocated size not APFS-exclusive size | G: file identity / allocated-space adapter | N: filesystem/mount semantics |
-| Safe disk deletion | D/N | C: full process evidence | C: full process evidence | BLOCKED here: unreadable live cwd; verified refusal | G: process + anchored filesystem adapter | BLOCKED pending Windows-writer proof |
-| Worktree rm/archive/restore | D/N | C: guards + GNU tar | C: guards + GNU tar | C: deletion blocked; GNU tar compatibility unit qualification | G: symlink/reparse point + archive adapters | BLOCKED destructive portion |
-| Approved cleanup plan/apply | D/N | C: same guards | C: same guards | V: read-only plan; apply cannot bypass unknown process evidence | G | C: plan read-only; destructive apply unavailable |
-| Hourly autoremove, grace, cap, fresh proof | I/N | C: evidence + task lifetime | C: same | bounded scan implemented; actual deletion BLOCKED here; no persistence assumption | G | C: no Windows process proof |
+| Safe disk deletion | D/N | C: full process evidence | C: full process evidence | V in private Linux scope; BLOCKED on managed host: unreadable live cwd | G: process + anchored filesystem adapter | BLOCKED pending Windows-writer proof |
+| Worktree rm/archive/restore | D/N | C: guards + GNU tar | C: guards + GNU tar | V in private Linux scope; managed host blocked; GNU tar exercised | G: symlink/reparse point + archive adapters | BLOCKED destructive portion |
+| Approved cleanup plan/apply | D/N | C: same guards | C: same guards | V: read-only plan; private-scope apply; unknown evidence still refuses | G | C: plan read-only; destructive apply unavailable |
+| Hourly autoremove, grace, cap, fresh proof | I/N | C: evidence + task lifetime | C: same | V: private-scope bounded/resumable scan, one removal and cap; host blocked; no persistence assumption | G | C: no Windows process proof |
 | MCP / reveal and force bypass guardrails | D/N | I/N | I/N | existing API restrictions retained; source/tests, full MCP e2e N in this phase | G | I/N |
-| Legacy migration and shell integration | D/N | N: old Mac services not equivalent | N | N; use explicit registration | G | N |
+| Legacy migration and shell integration | D/N | N: old Mac services not equivalent | N | V: retained legacy config/env/logs with XDG set/unset; shell integration N | G | N |
 
 ## Scope and adapters
 
@@ -107,7 +108,12 @@ Unavailable capability is `BLOCKED`/`NOT TESTED`, never a passed or silently ski
    Verify interoperability, forwarding, DNS and daemon/task lifetime across WSL shutdown.
 
 Targeted new tests should assert platform-native outcomes, not relax a guard to make an
-old fixture green. Guard-dependent legacy tests fail in this Codex container because PID 1
-cannot be inspected; keep those failures in receipts. Use mocks only for deterministic
+old fixture green. Many guard-dependent fixtures fail on the managed host at unreadable PID 1; other
+assertion differences require mechanism-level classification. Private-Linux parallel
+runs also observed transient unknown-live-PID refusals. Keep all failures in receipts;
+see [verification](checkpoint-verification.md). Use mocks only for deterministic
 policy/parser contracts, and real native process/filesystem tests for release qualification.
 The cloud ledger links exact current receipts and outstanding owners.
+
+The shortest currently available native runner plan, official platform references and
+Windows/WSL source gaps are in [native-runner-plan.md](native-runner-plan.md).

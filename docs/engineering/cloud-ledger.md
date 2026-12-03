@@ -1,79 +1,73 @@
 # Setu engineering ledger
 
-Updated 2026-12-03. Implementation owner: Codex cloud session. Current branch:
-`feat/linux-cloud-core`, continuing cloud commit `1f18467`. Upstream `main` was verified
-at `cc099385580e703ea05a376d0921a95ef929f6ce` (installed v0.1.15).
-No push, PR, deployment, Mac installation/access, or Quivly changes in this session.
+Updated 2026-12-03. Implementation owner: Codex cloud session. Branch:
+`feat/linux-cloud-core`, continuing `dae34f3` and `1f18467`; installed/upstream baseline
+`cc099385580e703ea05a376d0921a95ef929f6ce` (v0.1.15).
+No push, PR, deployment, paid provisioning, workflow execution, Mac access/installation,
+or Quivly change. Full-platform release decision: **NO-GO**.
 
-## Prioritized work and ownership
+## Prioritized work and acceptance
 
-| Priority | Work / acceptance | Owner | Current state |
+| Priority / acceptance | Owner | Evidence / next action |
+| --- | --- | --- |
+| P0: bounded/resumable autoremove, cap short circuit, fresh proof/grace/claims, no overlapping canceled worker | Codex cloud | `1f18467` retained: 32 visits / 60-second cooperative budget, persisted cursor, cancellation/kill/reap serialization. Private-Linux CLI scans 36 fixtures across restart, removes one eligible tree, retains protected trees, then stops at cap. Deadline/drop-owner unit tests pass. |
+| P0: actual Linux core from global CLI, two unrelated repos, no GUI/login-service dependency | Codex cloud | Six CLI lanes pass in supported local rootless Ubuntu 24.04, UID 1000, private namespace/workspace. Real HTTP/setup/procs, create/list/path, claims, preview and **VERIFIED cleanup**, SIGTERM lifetime. Managed-host core also passes with explicit **BLOCKED cleanup**. |
+| P0: keep files when ownership/live-use coverage is unknown, including force/unmanaged | Codex cloud | Strict proc adapter retained, filtered/unidentified mount + PID-view checks added. Same-UID PID 1 EACCES on host remains refusal. Private namespace is only scoped evidence, never proof against external shared-volume writers. |
+| P0: investigate default-parallel cleanup refusals; require a real green native suite | Linux implementation owner, unassigned after checkpoint | Candidate private parallel: 381 pass / 6 fail; two extra failures explicitly refuse unreadable live cwd. Serial: 383 pass / 4 Darwin failures. Historical original transaction assertion failure still unexplained despite isolated pass. Do not label these resolved/flaky from reruns alone. |
+| P0: current pressure, live resize and already waiting commands | Codex cloud | Both heavy CLI suites pass: expand/shrink, old high slot visibility, changed timeout, unknown-pressure concurrency refusal/lone-job fallback. Actual visible 16-GiB cgroup limit read. No reservation or cross-machine lock claim. |
+| P0: fix independently reproduced CLI/upgrade regressions | Codex cloud | Fixed content-dedup loss in follow (101 identical lines), legacy log root loss, and XDG hiding legacy config/env with retained DB. New real CLI tests pass on host and private Linux; byte-cursor follow has explicit bounds/gaps and fail-closed redaction. |
+| P1: global install + repo manifest + local overrides | Product/config owner, unassigned | Limited schema-1 explicit trusted snapshot import works with two ordinary clones. `.setu.json` stays inert. Complete [portable-manifest proposal](portable-project-manifest.md), automatic following/digest revocation/native shell contract remain future work. No repo-driven global cleanup or secret values. |
+| P1: native platform outcomes, not cross-build parity | Platform/release owners, unassigned | [Matrix](platform-matrix.md) and [shortest native runner plan](native-runner-plan.md) cover macOS 26 arm64/Intel, Linux desktop/server, managed Linux, native Windows, real WSL. Mac/Windows/WSL unavailable; Windows Unix compile gaps and WSL host-writer proof remain. |
+| P1: stable process handles and log edge contracts | Linux/log owners, unassigned | Pidfd adoption and hostile/unknown process evidence need native qualification. Append-follow passed; rotation/rewrite capture is limited, multiline streaming refuses; snapshot redaction across tail boundaries needs review. |
+
+## Exact checkpoint receipts
+
+All unfiltered suites retain **zero ignored tests**, with zero build warnings:
+
+| Runner | `1f18467` unchanged | `dae34f3` unchanged | Candidate |
 | --- | --- | --- | --- |
-| P0 | Bound/resume autoremove, stop after cap, preserve fresh proof/grace/claims and serialize cancellation | Codex cloud | `1f18467`: 32 visits / 60-second cooperative budget, persisted cursor and cancel/reap. Command-level cancellation tests remain green. Full removal/cap fixtures now correctly block on missing process evidence here. |
-| P0 | Real Linux core: clean host, two unrelated repos, create/list/path, claim/release, actual servers, non-GUI task lifetime | Codex cloud | Implemented; fresh-HOME/SETU_HOME e2e passed with two normal clones and real HTTP servers. No login PATH capture, resolver, Desktop or login service needed. |
-| P0 | Linux active-use safety must keep files on unknown evidence, including force/unmanaged options | Codex cloud | Implemented `/proc` adapter and hard unknown-coverage guard; preview/apply expose refusal. Unknown preflight persists no pending removal and does not prevent restarting ordinary work. Actual deletion remains **BLOCKED** here, not verified. |
-| P0 | Heavy admission respects visible container memory and live resizing | Codex cloud | Host MemAvailable constrained by visible cgroup v2 ancestors; actual 16-GiB cap observed, RSS labelled. Live-waiter reload/high old slots preserved. Missing evidence: lone-job / slots=1 fallback. No CPU/memory reservation or cross-machine locking claim. |
-| P0 | Secrets stay out of DB/public logs | Codex cloud | Found CLI raw-file tail bypass. CLI normal/follow now use redacted daemon API and fail closed. Synthetic secret reaches real jobs; served logs redact it and DB scan finds no value. Raw private files remain private local data, not an encrypted vault. |
-| P1 | Versioned repo config + local policy | Codex cloud | Limited schema-1 explicit trusted **snapshot import** implemented; local limits override, host policy cannot come from repo, clone/inspect/import execute no project commands. Automatic following/digest revocation, recipes, and required-value enforcement are not implemented. See [proposal](portable-project-manifest.md). |
-| P1 | Qualify successful cleanup with complete process evidence | Linux environment/release maintainer, unassigned | Need a dedicated inspectable PID namespace and private workspace. Run unfiltered lifecycle/deletion tests and require a VERIFIED cleanup receipt. Do not weaken guards or mark fixtures passed to hide blocked coverage. |
-| P1 | Full environment/platform parity | Platform/release maintainers, unassigned | [Capability matrix + proposed CI plan](platform-matrix.md) inventories macOS, Linux desktop/server, managed ephemeral Linux, Windows native and WSL separately. Windows native does not compile; Linux UI/service/DNS and WSL host-writer proof are gaps. Darwin paths were preserved but require qualification, including strict coverage behavior. |
-| P1 | Lossless redacted log following | Implementation owner unassigned | Current follow polls bounded 100-line redacted snapshots. Bursts/repeated full windows may coalesce. Add a cursor stream with equivalent fail-closed redaction before claiming lossless tail equivalence. |
+| Restricted managed host, parallel | 340 / 36 | 322 / 61 | 326 / 61 |
+| Private native Linux, non-root, parallel | 340 / 36 | 378 / 5 | 381 / 6 |
+| Private native Linux, non-root, serial diagnostic | not rerun | not rerun | 383 / 4 |
 
-Operator instructions and supported fallbacks: [cloud-mode.md](cloud-mode.md).
-No general platform layer was introduced: Linux process/memory adapters and the explicit
-foreground mode address concrete gaps. Future native adapters remain sequenced work.
+Cells are **passed / failed**, not green-suite claims. Four remaining serial cases need
+Darwin app/onboarding (`ditto`). Two candidate parallel cleanup failures explicitly print
+unknown live cwd (PIDs 2005/9553), then pass serially; the denial's underlying cause is
+unproven. The historical transaction test's missing diagnostic was improved without
+changing its expectation. Its earlier failure remains unexplained.
 
-## Current receipts
+The previous blanket classification of 57 failures as managed-only was too broad.
+PID 1 refusal explains representative guard stops, but diagnostic precedence and fixtures
+that never reach fault injection must be assessed individually. No failures were renamed
+skips. Earlier root/noexec container profile failures remain recorded with their concrete
+fixture-profile causes; the final runner uses ordinary non-root private writable fixtures.
 
-- `cargo build --locked`: passed, zero warnings; Rust 1.100.1, Linux x86_64, kernel 6.18.64.
-- Fresh unchanged `1f18467` full suite: **340 passed / 36 failed / 0 ignored**.
-  Current full suite: **322 passed / 61 failed / 0 ignored**, zero warnings. **28** old
-  failures now pass after native Linux supervision fixes. Current failures comprise
-  **4 Darwin app/onboarding failures** and **57 guard-dependent fixtures** whose successful
-  deletion/setup cannot be reached under the unreadable-PID guard. There are 53 new fixture
-  failures compared with that baseline, retained in the record. The suite is **not green**.
-- All **7 newly added targeted tests pass**: Linux self/listener identity; unknown cwd /
-  absent procfs; actual cgroup reading; parent-limit arithmetic; manifest host-policy /
-  secret-value/version rejection; local override precedence; non-overwriting GNU tar restore.
-  Existing deadline/async-owner cancellation and heavy concurrency tests also pass.
-- `linux-cloud-e2e.py`: passed core workflow with two fresh ordinary clones, local overrides,
-  trusted imports, setup/proc commands, distinct ports, routed/direct HTTP, claim/release,
-  public normal/follow log redaction, secret-free DB, actual memory readings, read-only plan
-  and owned-server termination on SIGTERM. Cleanup receipt is explicitly **BLOCKED** because
-  live PID 1's cwd cannot be inspected. It verifies retention/refusal, not deletion.
-- Fresh baseline CLI probes expose missing cloud setup, absent Linux memory readings and
-  the old daemon-start fallback; the new workflow does not reach import on that baseline.
-- Exact test lists/counts: `/workspace/setu-linux-verification.json`; baseline probes:
-  `/workspace/setu-linux-baseline-probes.json`. Logs under `/tmp/setu-linux-*.log` include
-  unfiltered current/baseline Rust output, the real CLI workflow, and heavy/legacy e2e runs.
-- `heavy-e2e.sh` and `heavy-resize-e2e.py` both passed with the current binary. The legacy
-  `cloud-projects-e2e.py` passes bare-project setup and 36-run cursor/restart checks, then
-  **fails** its expected-deletion assertion under the new unknown-process guard. Its output
-  remains a blocked deletion receipt, not a passed e2e. `git diff --check` passed.
-  No Mac, WSL or Windows execution occurred.
+Detailed commands, platform scope, exact failure mechanisms, no-guess decision and test
+receipts: [checkpoint-verification.md](checkpoint-verification.md).
+Machine-readable hashes/counts: [checkpoint-receipts.json](checkpoint-receipts.json).
+Raw logs, regression receipts and private-runner Dockerfile/harness:
+`/workspace/setu-checkpoint-receipts/`. Operator fallbacks: [cloud-mode.md](cloud-mode.md).
+Official process/WSL/PID references: [linux-process-evidence.md](linux-process-evidence.md)
+and [native-runner-plan.md](native-runner-plan.md).
 
-## Observations and remaining blockers
+## Supplied Mac evidence and practical limits
 
-The parent session supplied these Mac observations: one heavy slot was verified for new
-invocations; two old jobs were left running; old waiters could retain old config and old
-slot one could be hidden. The latest autoremove report skipped 78 capped candidates;
-an earlier evaluation timed out after one hour, then the next said already running.
-16 GiB free and load about 41 was a temporary observation, not durable-fix evidence.
-These are parent-supplied Mac facts, not cloud measurements.
+The parent session observed one heavy slot for new invocations; two old jobs were not
+stopped, existing waiters could retain old config, and shrinking to slot zero could hide
+old slot one. The latest autoremove report skipped 78 capped candidates. A prior sweep
+timed out after one hour and the next evaluation said already running. 16 GiB free and
+load about 41 was temporary recovery, not a durable fix. These are parent-supplied facts,
+not measurements or changes made to the Mac by this session.
 
-The initial cloud phase had 340/36 versus upstream 333/36 and passed no-server cleanup
-fixtures using inert Linux process stubs. That was not native active-use qualification;
-this follow-up removes the unsafe empty-scan assumption. Earlier historical receipts
-remain in `/workspace/setu-verification.json` and `/tmp/setu-{baseline-test,test}.log`.
+The first cloud phase's inert Linux process stubs did not qualify active-use safety.
+The strict adapter now preserves unknown-use files. Direct namespace creation on the
+managed host is blocked (`uid_map` read-only); its supported existing rootless Docker
+runtime provided private-scope positive cleanup evidence without privileged flags,
+remounts or security changes. Other users/namespaces on shared storage remain outside
+that proof. WSL deletion remains refused pending Windows-host evidence.
 
-This managed environment denies some live cwd reads and cannot create a private namespace:
-`unshare` fails because `/proc/self/uid_map` is read-only. Safe successful deletion is
-therefore an environment blocker. Supported fallback: preserve files or use an inspectable
-private PID namespace/workspace on a qualified host. WSL destructive cleanup is separately
-refused pending Windows-host use proof. No bypass flag is provided.
-
-The scan budget is cooperative; uninterruptible filesystem calls and a guarded removal
-already underway may outlast it while serialization is retained. Explicit planning/apply
-retain their three-/six-hour cooperative budgets. Mixed old/new heavy wrappers and separate
-state roots do not share the new admission protocol. Full parity and release qualification
-remain open; the matrix proposes repeatable native CI rather than claiming it ran here.
+Budgeting is cooperative; an uninterruptible filesystem call or guarded removal already
+underway can outlast the budget while serialization remains held. Explicit plan/apply
+retain three-/six-hour cooperative budgets. Mixed old/new wrappers or separate state
+roots do not share the new admission protocol. Native Desktop/DNS/service outcomes and
+Windows adapters remain real gaps. No general platform layer or new CI was introduced.

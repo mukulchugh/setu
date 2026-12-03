@@ -37,7 +37,9 @@ Do not assume ephemeral containers, their sockets, or their state will survive a
 The cloud proxy binds loopback, defaults to unprivileged port 7777, and respects a local
 `proxy_port`. It does not start a DNS service or self-update via Homebrew. On Linux,
 defaults are XDG config/state paths; a pre-existing legacy Linux `setu.db` is retained at
-its old Library path. `SETU_HOME` overrides all these paths for isolation. macOS paths
+its old Library path, with its old `~/.config/setu` project/env registrations and
+`~/Library/Logs/Setu` history retained as one coherent installation, even when XDG config
+is set. Fresh Linux installations use XDG paths. `SETU_HOME` overrides all paths. macOS paths
 and default service behavior are unchanged.
 
 ## Versioned project settings: implemented subset
@@ -114,9 +116,15 @@ review; they do not bypass cleanup guards. Host policy stays in local `config.to
 Supply secrets through existing local `setu env` layers, never Git. Files and raw logs
 are private local files (not an encrypted OS vault). The DB and public log API contain
 no secret values. CLI logs now use that same redacted API and fail if redaction evidence
-is unreadable; they no longer tail raw files. Follow polls bounded 100-line redacted
-windows; bursts beyond the window and repeated identical full windows can be coalesced.
-A lossless cursor-based stream remains work, and raw private files must not be shared.
+is unreadable; they no longer tail raw files. Follow starts with up to 100 complete lines,
+then uses validated byte cursors: repeated lines and append bursts are drained without
+content deduplication. Each response rechecks current and historical secrets, including
+empty polls. Partial lines are withheld until newline; multiline secret values refuse
+streaming. Replies read at most 256 KiB across at most 64 proc logs; a line exceeding that
+bound refuses output. Rotation, removal and observed truncation report explicit gaps or
+resets; overwritten bytes cannot be recovered and a reset may replay the current file.
+This is append-follow qualification, not lossless rotation/rewrite capture. Raw private
+files must not be shared. Normal snapshot logs remain a separate bounded-tail interface.
 
 ## Networking and job scope
 
@@ -144,14 +152,22 @@ coordination domains. There is no cross-machine locking or distributed resource 
 `disk`, `disk clean` preview, explicit cleanup plans and refusal reporting work on Linux.
 Linux destructive guards require a complete readable process/cwd scan in the current PID
 namespace, along with the existing dirty/unpushed/fresh-fetch/claim/main/pin/state guards.
-Uninspected live PIDs, missing procfs, or unknown identity keep files. `--force` and
+Uninspected live PIDs, missing/unidentified/filtered procfs, a mismatched `/proc/self`
+PID view, or unknown identity keep files. Matching UIDs alone do not establish permission. `--force` and
 `--include-unmanaged` cannot override this. Unreadable evidence is not an empty process
 table, not a successful preview, and not permission to delete.
 
 This managed Codex container denies some live-PID cwd reads and disallows creating a
-private user/PID namespace (`/proc/self/uid_map` is read-only). Here, cleanup is **blocked**,
+private user/PID namespace directly (`/proc/self/uid_map` is read-only). On the managed
+host, cleanup is **blocked**,
 and `doctor`, preview and apply expose the reason. A refused removal must not leave a
 pending record that prevents normal work from restarting.
+
+The already available rootless Docker runtime provided a supported separate native Linux
+verification scope: Ubuntu 24.04, UID 1000, private PID namespace and writable private
+fixture layer, read-only test inputs, network disabled, no privileged/host-PID flags.
+The global CLI completed real preview and cleanup against two disposable repos there.
+This does not qualify arbitrary multi-user Linux hosts, which may also deny live cwd reads.
 
 Use a dedicated, fully inspectable PID namespace **with a private workspace** on a
 qualified Linux host, or preserve the files for a qualified host. A namespace cannot
