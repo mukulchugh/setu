@@ -2110,6 +2110,7 @@ impl Daemon {
 
     /// Remove one auto-removal item, after re-checking live state: pinned, or used since the snapshot.
     fn ar_remove(self: &Arc<Self>, rt: &tokio::runtime::Handle, it: &autoremove::Item) -> Result<()> {
+        if crate::evaluation::stopped() { bail!("evaluation cancelled or budget exhausted"); }
         {
             let inner = self.lock();
             let r = inner.state.runs.get(&it.key).ok_or_else(|| anyhow!("run is no longer registered"))?;
@@ -2139,28 +2140,30 @@ impl Daemon {
         let cfgs = config::load_all()?;
         let me = Arc::clone(self);
         let rt = tokio::runtime::Handle::current();
-        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let job = crate::evaluation::run(autoremove::SWEEP_BUDGET, move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
-            autoremove::sync_excludes(&cfgs);
-            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let items = autoremove::items_from(&cfgs, &runs, |_| None);
             let mut st = autoremove::load_state(&me.db)?;
             let now = crate::disk::now_secs();
+            let capped = st.removals.day == autoremove::local_day(now) && st.removals.count >= policy.daily_cap;
+            if !dry_run && !capped { autoremove::sync_excludes(&cfgs); }
             let audit = |op: &str, run: &str, extra: Value| worktree::audit("autoremove", None, op, run, extra);
             let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |s: &autoremove::AutoState| autoremove::save_state(&me.db, s);
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
-            let decisions = autoremove::sweep(&items, &policy, &mut st, &deps);
+            let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
+            let report = autoremove::sweep_batch(&items, &policy, &mut st, &deps, autoremove::SWEEP_ITEMS);
             let mut pruned = Vec::new();
             if !dry_run {
                 autoremove::save_state(&me.db, &st)?;
-                pruned = autoremove::prune_archives(&paths::archive_dir(), now);
+                if !crate::evaluation::stopped() { pruned = autoremove::prune_archives(&paths::archive_dir(), now); }
                 for p in &pruned {
                     worktree::audit("autoremove", None, "autoremove-pruned-archive", "", json!({ "archive": p }));
                 }
             }
-            Ok(json!({ "dry_run": dry_run, "decisions": decisions, "removed_today": st.removals.count, "daily_cap": policy.daily_cap, "pruned_archives": pruned.len() }))
+            Ok(json!({ "dry_run": dry_run, "decisions": report.decisions, "scan": { "scanned": report.scanned, "remaining": report.remaining, "capped": report.capped, "interrupted": report.interrupted, "cursor": report.cursor }, "removed_today": st.removals.count, "daily_cap": policy.daily_cap, "pruned_archives": pruned.len() }))
         });
-        tokio::time::timeout(Duration::from_secs(3600), job).await.map_err(|_| anyhow!("auto-remove evaluation timed out after an hour"))??
+        job.await?
     }
 
     /// `setu autoremove --plan`: evaluate every run with the normal thresholds but no grace period,
@@ -2172,16 +2175,18 @@ impl Daemon {
         let runs = self.lock().state.runs.clone();
         let cfgs = config::load_all()?;
         let me = Arc::clone(self);
-        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let job = crate::evaluation::run(Duration::from_secs(3 * 3600), move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
             autoremove::sync_excludes(&cfgs);
-            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let items = autoremove::items_from(&cfgs, &runs, |_| None);
             let now = crate::disk::now_secs();
             let audit = |_: &str, _: &str, _: Value| {};
             let remove = |_: &autoremove::Item| -> Result<()> { bail!("a plan never removes") };
             let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
+            let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
             let (plan, decisions) = autoremove::make_plan(&items, &policy, &deps);
+            if crate::evaluation::stopped() { bail!("making the plan cancelled or budget exhausted; no partial plan saved"); }
             autoremove::save_plan(&me.db, (!plan.entries.is_empty()).then_some(&plan))?;
             if !plan.entries.is_empty() {
                 worktree::audit("autoremove", None, "autoremove-planned", "", json!({ "plan": plan.id, "entries": plan.entries.len() }));
@@ -2197,7 +2202,7 @@ impl Daemon {
                 "unmanaged": unmanaged,
             }))
         });
-        tokio::time::timeout(Duration::from_secs(3 * 3600), job).await.map_err(|_| anyhow!("making the plan timed out after three hours"))??
+        job.await?
     }
 
     /// Read-only: the stored plan, or null.
@@ -2224,21 +2229,22 @@ impl Daemon {
         let cfgs = config::load_all()?;
         let me = Arc::clone(self);
         let rt = tokio::runtime::Handle::current();
-        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let job = crate::evaluation::run(Duration::from_secs(6 * 3600), move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
             // Consumed up front: a plan is approved once, even if this run is interrupted.
             autoremove::save_plan(&me.db, None)?;
             autoremove::sync_excludes(&cfgs);
-            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let items = autoremove::items_from(&cfgs, &runs, |_| None);
             let audit = |op: &str, run: &str, extra: Value| worktree::audit("autoremove", None, op, run, extra);
             let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+            let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
             let decisions = autoremove::apply_plan(&plan, &items, &policy, &deps);
             let removed = decisions.iter().filter(|d| d.action == "removed").count();
-            Ok(json!({ "plan": plan.id, "decisions": decisions, "removed": removed }))
+            Ok(json!({ "plan": plan.id, "decisions": decisions, "removed": removed, "interrupted": crate::evaluation::stopped() }))
         });
-        tokio::time::timeout(Duration::from_secs(6 * 3600), job).await.map_err(|_| anyhow!("applying the plan timed out after six hours"))??
+        job.await?
     }
 
     pub fn claim(&self, actor: &str, client: Option<&str>, wanted: &str, holder: &str, pid: Option<i32>) -> Result<Value> {

@@ -18,6 +18,7 @@ mod disk_measure;
 mod dns;
 mod doctor;
 mod env;
+mod evaluation;
 mod globalcfg;
 mod heavy;
 mod model;

@@ -71,6 +71,9 @@ impl Out {
 /// Run `cmd` with piped output and a deadline. The child leads its own process group, so a
 /// timeout kills it and everything it spawned.
 pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, ExecError> {
+    if crate::evaluation::stopped() {
+        return Err(ExecError::Unknown("evaluation cancelled or budget exhausted".into()));
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = cmd.spawn().map_err(|e| ExecError::Unknown(format!("could not run {:?}: {e}", cmd.get_program())))?;
     let drain = |s: Option<Box<dyn Read + Send>>| {
@@ -97,12 +100,12 @@ pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, Exe
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline || crate::evaluation::stopped() => {
                 // SAFETY: killpg on the group we created with process_group(0).
                 unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("timed out after {}s", timeout.as_secs()));
+                break Err(if crate::evaluation::stopped() { "evaluation cancelled or budget exhausted".into() } else { format!("timed out after {}s", timeout.as_secs()) });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(8)),
             Err(e) => break Err(format!("waiting failed: {e}")),

@@ -55,7 +55,7 @@ setu: run every worktree's app and workers at its own local URL
                                      mark a worktree as being edited by you (default pid: the parent shell)
   setu release <run> [--as name]  drop a claim (without --as: whatever claim is there)
   setu claims                     who holds which worktree
-  setu autoremove [--dry-run]     evaluate auto-removal now (needs [auto_remove] enabled) and print every decision
+  setu autoremove [--dry-run]     evaluate a bounded auto-removal batch (needs [auto_remove] enabled)
   setu autoremove --plan          list every worktree that is safe to remove now and save it as a plan (removes nothing)
   setu autoremove --apply <id>    remove exactly that plan's worktrees, re-checking each first (works with auto-removal off)
   setu autoremove --show          print the stored plan
@@ -362,12 +362,20 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
                 println!("dry run: nothing was removed or recorded");
             }
             if list.is_empty() {
-                println!("no decisions: nothing is a candidate, nothing changed");
+                println!("no new decisions in this batch");
             }
             for d in &list {
                 println!("{:<44} {:<16} {}", d["run"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"), d["reason"].as_str().unwrap_or(""));
             }
             println!("removed today: {} of {}; archives pruned: {}", out["removed_today"], out["daily_cap"], out["pruned_archives"]);
+            if let Some(scan) = out.get("scan") {
+                println!("scan: {} visited; {} left in this pass", scan["scanned"], scan["remaining"]);
+                if scan["capped"].as_bool() == Some(true) {
+                    println!("daily cap reached; eligibility checks resume on the next local day");
+                } else if scan["interrupted"].as_bool() == Some(true) {
+                    println!("evaluation budget exhausted; unfinished work was kept for a later pass");
+                }
+            }
             Ok(())
         }
         Some("adopt") => {
