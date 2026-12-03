@@ -1,7 +1,7 @@
 # Setu engineering ledger
 
 Updated 2026-12-03. Implementation owner: Codex cloud session. Branch:
-`feat/linux-cloud-core`, targeted follow-up from `5ab8a51` after `dae34f3` / `1f18467`; installed/upstream baseline
+`feat/linux-cloud-core`, artifact builds from exact `cae57c2`, after `5ab8a51` / `dae34f3` / `1f18467`; installed/upstream baseline
 `cc099385580e703ea05a376d0921a95ef929f6ce` (v0.1.15).
 No push, PR, deployment, paid provisioning, workflow execution, Mac access/installation,
 or Quivly change. Full-platform release decision: **NO-GO**.
@@ -19,6 +19,7 @@ or Quivly change. Full-platform release decision: **NO-GO**.
 | P1: global install + repo manifest + local overrides | Product/config owner, unassigned | Limited schema-1 explicit trusted snapshot import works with two ordinary clones. `.setu.json` stays inert. Complete [portable-manifest proposal](portable-project-manifest.md), automatic following/digest revocation/native shell contract remain future work. No repo-driven global cleanup or secret values. |
 | P1: native platform outcomes, not cross-build parity | Platform/release owners, unassigned | [Matrix](platform-matrix.md) and [shortest native runner plan](native-runner-plan.md) cover macOS 26 arm64/Intel, Linux desktop/server, managed Linux, native Windows, real WSL. Mac/Windows/WSL unavailable; Windows Unix compile gaps and WSL host-writer proof remain. |
 | P1: stable process handles and log edge contracts | Linux/log owners, unassigned | Pidfd adoption and hostile/unknown process evidence need native qualification. Append-follow passed; rotation/rewrite capture is limited, multiline streaming refuses; snapshot redaction across tail boundaries needs review. |
+| P1: cloud builds for all supported/requested targets; separate compilation, format checks and native proof | Codex cloud | Exact `cae57c2`: 6 CLI target builds + universal Mac CLI container verified; Windows GNU/MSVC x64 and MSVC ARM64 checks fail with 155 source errors; SwiftUI app toolchain absent. Two musl builds retain one warning each. No Mac access or new runtime suite. [Build matrix](cloud-build-matrix.md). |
 
 ## Exact `5ab8a51` checkpoint receipts (historical)
 
@@ -77,6 +78,44 @@ phase; one immutable baseline failure is unclassified. They remain open, not ren
 fixture skips. The prototype's aggregate exit propagation was corrected in the checked-in
 reproducer and verified with an explicitly failing stub; product counts come from the
 recorded per-invocation libtest results, never the stub. Full-parity release remains NO-GO.
+
+## Cloud artifact build checkpoint
+
+Build source remains exact `cae57c2367e1aaed0543eca665223a519290d0d7`; this follow-up
+changes documentation only. [Matrix + full checksums](cloud-build-matrix.md),
+[machine receipts](cloud-build-receipts.json), [future native recipe](cloud-build-native-recipe.md).
+Raw build/toolchain logs and deliverable archives: `/workspace/setu-platform-builds/`.
+
+All six CLI target builds exited 0: macOS arm64/x86_64, Linux GNU x86_64/arm64 and static
+musl x86_64/arm64. A seventh binary archive contains a standard universal Mach-O CLI
+container with both thin payloads preserved exactly. Format, load dependencies/rpaths,
+ELF symbol versions, archive members/executable modes and SHA-256 hashes were verified.
+Only x86_64 Linux GNU/musl version smoke checks ran; no cleanup/full Linux suite or native
+Mac/Windows/WSL execution occurred. Native GNU x86_64 requires glibc 2.39; ARM GNU
+requires 2.28 by ELF metadata. Mac CLI load commands declare macOS 15 minimum; generated
+SDK 27 metadata does not mean a SwiftUI SDK 27 toolchain exists here. No Developer ID,
+notarization or native signature qualification. Musl emits one retained time_t warning
+per architecture; the other four target builds have zero warnings.
+
+Windows GNU/MSVC x64 and MSVC ARM64 cross-target checks each reach Setu and fail with
+155 POSIX/Unix source errors; no `.exe` is manufactured. Providing real resource
+compilers resolved an initial setup issue, not those source gaps. macOS Setu.app requires
+Swift 6.2/macOS 26 frameworks/build tools absent here (`swift` exits 127); CLI cross-builds
+do not represent a complete app release. No supported native runner besides the excluded
+Mac was available. Native recipes are proposed only; no workflow/settings change,
+paid runner, push, release publication, Mac access/installation/preparation or source
+rewrite occurred. Global CLI + portable snapshot + local override behavior is unchanged.
+
+The recommended full SDK image briefly exhausted disk and interrupted an ARM attempt.
+A digest-verified public OCI SDK layer was instead extracted into workspace without
+unneeded docs, and supported cargo-zigbuild 0.24.1/Zig 0.17.1 resolved initial linker-flag
+failures. These retries and failures remain in receipts; no isolation/permission changes.
+
+Library source save is unconfirmed with no ID; read-only search/recent listing found no
+matching item. The prescribed upload helper's separate read-only discovery returns
+HTTP 401. No uncertain write or alternate route was retried. Cloud artifacts are ready
+for delivery, but Library availability is a remaining delivery blocker. Full platform/
+feature-parity release remains **NO-GO** despite successful POSIX CLI builds.
 
 ## Supplied Mac evidence and practical limits
 
