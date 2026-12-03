@@ -110,26 +110,103 @@ pub(super) fn checked_cwds(root: &Path, dir: &Path) -> Result<Vec<i32>, String> 
         let first = match read() {
             Ok(s) => parse_stat(&s).ok_or_else(|| format!("cannot parse process identity for pid {pid}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(format!("cannot read process identity for pid {pid}")),
+            Err(_error) => {
+                #[cfg(test)]
+                record_process_outcome(&base, pid, None, &_error, "stat", "refused", 0);
+                return Err(format!("cannot read process identity for pid {pid}"));
+            }
         };
         if !live(&first) || first.flags & 0x0020_0000 != 0 { continue; } // PF_KTHREAD has no userspace cwd
         let cwd = match std::fs::read_link(base.join("cwd")) {
             Ok(c) => c,
-            Err(_) => {
-                let vanished = matches!(std::fs::metadata(&base), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-                if vanished || read().ok().and_then(|s| parse_stat(&s)).is_some_and(|s| !live(&s)) { continue; }
+            Err(_error) => {
+                // exit_fs can clear cwd while stat still reports a runnable process.
+                // Wait at most 5 ms for positive exit evidence, only after ENOENT.
+                // A persistent live/unknown process or changed identity still refuses.
+                #[cfg(test)]
+                let mut waited_ms = 0;
+                let exited = if _error.kind() == std::io::ErrorKind::NotFound {
+                    confirm_exit_after_missing_cwd(first.ticks, read, |duration| {
+                        #[cfg(test)]
+                        { waited_ms += duration.as_millis(); }
+                        std::thread::sleep(duration);
+                    })?
+                } else {
+                    let vanished = matches!(std::fs::metadata(&base), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                    vanished || read().ok().and_then(|s| parse_stat(&s)).is_some_and(|s| !live(&s))
+                };
+                #[cfg(test)]
+                record_process_outcome(&base, pid, Some(&first), &_error, "cwd", if exited { "exit-confirmed" } else { "refused" }, waited_ms);
+                if exited { continue; }
                 return Err(format!("cannot read cwd for live pid {pid}; use an inspectable, private PID namespace for cleanup"));
             }
         };
         let second = match read() {
             Ok(s) => parse_stat(&s).ok_or_else(|| format!("cannot recheck pid {pid}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(format!("cannot recheck pid {pid}")),
+            Err(_error) => {
+                #[cfg(test)]
+                record_process_outcome(&base, pid, Some(&first), &_error, "stat-recheck", "refused", 0);
+                return Err(format!("cannot recheck pid {pid}"));
+            }
         };
         if first.ticks != second.ticks { return Err("process table changed during inspection; retry cleanup".into()); }
         if cwd.starts_with(&dir) { found.push(pid); }
     }
     Ok(found)
+}
+
+/// ENOENT is not exit proof: require a missing stat or the same incarnation's
+/// non-live state. The callback boundaries keep this small Linux race deterministic in tests.
+fn confirm_exit_after_missing_cwd(
+    ticks: u64,
+    mut read: impl FnMut() -> std::io::Result<String>,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<bool, String> {
+    for delay in [0, 1, 4] {
+        if delay != 0 { pause(std::time::Duration::from_millis(delay)); }
+        let current = match read() {
+            Ok(text) => match parse_stat(&text) { Some(s) => s, None => return Ok(false) },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        if current.ticks != ticks { return Err("process table changed during inspection; retry cleanup".into()); }
+        if !live(&current) { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// Opt-in fixture diagnostics. Never records cwd targets, comm, executable, argv or env.
+/// Sampling occurs only AFTER the guard decides its outcome and cannot authorize deletion.
+#[cfg(test)]
+fn record_process_outcome(base: &Path, pid: i32, first: Option<&Stat>, error: &std::io::Error, operation: &str, outcome: &str, waited_ms: u128) {
+    if std::env::var_os("SETU_TEST_PROC_EVIDENCE").is_none() { return; }
+    let began = std::time::Instant::now();
+    let mut samples = Vec::new();
+    for delay in [0, 1, 4, 15] {
+        if delay != 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
+        let current = std::fs::read_to_string(base.join("stat"));
+        let parsed = current.as_ref().ok().and_then(|s| parse_stat(s));
+        let cwd_errno = std::fs::read_link(base.join("cwd")).err().and_then(|e| e.raw_os_error());
+        let status = std::fs::read_to_string(base.join("status")).ok();
+        let uids = status.as_deref().and_then(|s| s.lines().find_map(|l| l.strip_prefix("Uid:")))
+            .map(|s| s.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).collect::<Vec<_>>());
+        samples.push(serde_json::json!({
+            "elapsed_us": began.elapsed().as_micros(),
+            "stat_errno": current.as_ref().err().and_then(|e| e.raw_os_error()),
+            "state": parsed.as_ref().map(|s| s.state.to_string()),
+            "start_ticks": parsed.as_ref().map(|s| s.ticks),
+            "same_incarnation": parsed.as_ref().zip(first).map(|(s, f)| s.ticks == f.ticks),
+            "ppid": parsed.as_ref().map(|s| s.ppid), "uids": uids,
+            "cwd_errno": cwd_errno,
+        }));
+    }
+    eprintln!("SETU_PROC_CWD_EVIDENCE {}", serde_json::json!({
+        "test": std::thread::current().name(), "scanner_pid": std::process::id(),
+        "observed_pid": pid, "first_state": first.map(|s| s.state.to_string()),
+        "first_start_ticks": first.map(|s| s.ticks), "first_ppid": first.map(|s| s.ppid),
+        "operation": operation, "errno": error.raw_os_error(), "guard_outcome": outcome, "waited_ms": waited_ms, "samples": samples,
+    }));
 }
 
 /// Match LISTEN socket inodes owned by this PID, in this PID's network namespace.
@@ -174,6 +251,43 @@ mod tests {
         assert_eq!(checked_cwds(&root, &root).unwrap(), vec![123]);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(checked_cwds(&root, Path::new("/tmp")).is_err());
+    }
+
+    fn fixture_stat(state: char, ticks: u64) -> String {
+        let mut fields = vec!["0".to_owned(); 22];
+        fields[0] = state.to_string(); fields[19] = ticks.to_string();
+        format!("123 (fixture) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn missing_cwd_waits_briefly_for_same_incarnation_exit_proof() {
+        let mut states = ['R', 'R', 'Z'].into_iter();
+        let mut waits = Vec::new();
+        assert!(confirm_exit_after_missing_cwd(42,
+            || Ok(fixture_stat(states.next().unwrap(), 42)),
+            |d| waits.push(d.as_millis())).unwrap());
+        assert_eq!(waits, vec![1, 4]);
+        let mut reads = 0;
+        assert!(confirm_exit_after_missing_cwd(42, || {
+            reads += 1;
+            if reads == 1 { Ok(fixture_stat('R', 42)) }
+            else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) }
+        }, |_| {}).unwrap());
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn missing_cwd_never_excuses_live_unknown_or_reused_processes() {
+        let mut reads = 0;
+        assert!(!confirm_exit_after_missing_cwd(42, || {
+            reads += 1; Ok(fixture_stat('R', 42))
+        }, |_| {}).unwrap());
+        assert_eq!(reads, 3, "persistent live evidence stays unknown after the bounded retry");
+        assert!(!confirm_exit_after_missing_cwd(42,
+            || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)), |_| {}).unwrap());
+        assert!(!confirm_exit_after_missing_cwd(42, || Ok("malformed".into()), |_| {}).unwrap());
+        assert!(confirm_exit_after_missing_cwd(42, || Ok(fixture_stat('Z', 43)), |_| {}).is_err(),
+            "even a non-live replacement must not stand in for the original identity");
     }
 
     #[test]

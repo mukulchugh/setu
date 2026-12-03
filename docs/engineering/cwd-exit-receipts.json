@@ -1,0 +1,569 @@
+{
+  "date": "2026-12-03",
+  "base_commit": "5ab8a5182a42c74d6b9fabae91146c7368e594b9",
+  "scope": "Two named Linux cleanup fixtures, bounded process-exit investigation only",
+  "raw_receipts": "/workspace/setu-cwd-followup",
+  "image_id": "sha256:34d068fcefae246d7481cc4ddf5ab2d44c9a819a0b415b774141b99ed2877e71",
+  "runtime": {
+    "uid": 1000,
+    "network": "none",
+    "private_PID_namespace": true,
+    "private_fixture_layer": true,
+    "privileged_flags": false,
+    "permissions_expanded": false,
+    "maximum_concurrent_containers": 2,
+    "fixture_threads_per_container": 2,
+    "noop_workers_per_container": 2
+  },
+  "result": "ENOENT cwd/exit availability race reproduced in both fixture types; narrow bounded positive-exit recheck implemented",
+  "historical_PIDs_2005_9553": "No same-process metadata retained; exact historical events cannot be reconstructed",
+  "phases": [
+    {
+      "log": "unchanged-repeats.jsonl",
+      "sha256": "612fe9276029d82c2d04e119929dcbba279f5025cd518279aebd14f3e43b4db1",
+      "invocations": 84,
+      "passed": 143,
+      "failed": 1,
+      "ignored": 0,
+      "groups": [
+        {
+          "group": "isolated-scratch",
+          "invocations": 12,
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "isolated-nested",
+          "invocations": 12,
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-serial",
+          "invocations": 12,
+          "passed": 24,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-parallel",
+          "invocations": 24,
+          "passed": 47,
+          "failed": 1,
+          "ignored": 0,
+          "fixture_threads": 2
+        },
+        {
+          "group": "pair-parallel-with-noop-exec",
+          "invocations": 24,
+          "passed": 48,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 2
+        }
+      ]
+    },
+    {
+      "log": "diagnostic-repeats.jsonl",
+      "sha256": "8086b88b597ead47c1166c89914b80d86c5bbe990b9d313d17214cfec9e41b8d",
+      "invocations": 84,
+      "passed": 143,
+      "failed": 1,
+      "ignored": 0,
+      "groups": [
+        {
+          "group": "isolated-scratch",
+          "invocations": 12,
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "isolated-nested",
+          "invocations": 12,
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-serial",
+          "invocations": 12,
+          "passed": 24,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-parallel",
+          "invocations": 24,
+          "passed": 48,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 2
+        },
+        {
+          "group": "pair-parallel-with-noop-exec",
+          "invocations": 24,
+          "passed": 47,
+          "failed": 1,
+          "ignored": 0,
+          "fixture_threads": 2
+        }
+      ]
+    },
+    {
+      "log": "diagnostic-extra-repeats.jsonl",
+      "sha256": "3247e0652580ef7aa3f5635ca5cc44b468d585479c5f8a762d3d267b6d28a916",
+      "invocations": 80,
+      "passed": 118,
+      "failed": 2,
+      "ignored": 0,
+      "groups": [
+        {
+          "group": "scratch-with-noop-exec",
+          "invocations": 40,
+          "passed": 39,
+          "failed": 1,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-parallel-with-noop-exec-extra",
+          "invocations": 40,
+          "passed": 79,
+          "failed": 1,
+          "ignored": 0,
+          "fixture_threads": 2
+        }
+      ]
+    },
+    {
+      "log": "patched-repeats.jsonl",
+      "sha256": "eac52d9a73a329ab033513d3f1e803477679069ffe35189585a19ad26935fe5b",
+      "invocations": 84,
+      "passed": 143,
+      "failed": 1,
+      "ignored": 0,
+      "groups": [
+        {
+          "group": "isolated-scratch",
+          "invocations": 12,
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "isolated-nested",
+          "invocations": 12,
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-serial",
+          "invocations": 12,
+          "passed": 24,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-parallel",
+          "invocations": 24,
+          "passed": 48,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 2
+        },
+        {
+          "group": "pair-parallel-with-noop-exec",
+          "invocations": 24,
+          "passed": 47,
+          "failed": 1,
+          "ignored": 0,
+          "fixture_threads": 2
+        }
+      ]
+    },
+    {
+      "log": "stat-evidence-repeats.jsonl",
+      "sha256": "5b242d0604280fe88cca671cfdd8e0f3d222a25847ba45c6e4a3682b0e078d86",
+      "invocations": 80,
+      "passed": 120,
+      "failed": 0,
+      "ignored": 0,
+      "groups": [
+        {
+          "group": "scratch-with-noop-exec",
+          "invocations": 40,
+          "passed": 40,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 1
+        },
+        {
+          "group": "pair-parallel-with-noop-exec-extra",
+          "invocations": 40,
+          "passed": 80,
+          "failed": 0,
+          "ignored": 0,
+          "fixture_threads": 2
+        }
+      ]
+    }
+  ],
+  "reproduced_failures": [
+    {
+      "group": "pair-parallel-with-noop-exec",
+      "iteration": 16,
+      "exit_code": 101,
+      "evidence": [
+        {
+          "test": "worktree::tests::an_ignored_nested_repository_is_archived_with_its_history",
+          "scanner_pid": 50762,
+          "observed_pid": 51265,
+          "first_state": "R",
+          "first_start_ticks": 672184,
+          "first_ppid": 51262,
+          "cwd_errno": 2,
+          "guard_outcome": "refused",
+          "samples": [
+            {
+              "elapsed_us": 39,
+              "stat_errno": null,
+              "state": "Z",
+              "start_ticks": 672184,
+              "same_incarnation": true,
+              "ppid": 51262,
+              "uids": [
+                1000,
+                1000,
+                1000,
+                1000
+              ],
+              "cwd_errno": 2
+            },
+            {
+              "elapsed_us": 1361,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            },
+            {
+              "elapsed_us": 5464,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            },
+            {
+              "elapsed_us": 20633,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "group": "scratch-with-noop-exec",
+      "iteration": 23,
+      "exit_code": 101,
+      "evidence": [
+        {
+          "test": "autoremove::tests::a_scratch_merge_check_is_removable_only_while_its_unpushed_commits_are_all_merges",
+          "scanner_pid": 32253,
+          "observed_pid": 33604,
+          "first_state": "R",
+          "first_start_ticks": 696110,
+          "first_ppid": 9,
+          "cwd_errno": 2,
+          "guard_outcome": "refused",
+          "samples": [
+            {
+              "elapsed_us": 16,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            },
+            {
+              "elapsed_us": 1614,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            },
+            {
+              "elapsed_us": 5723,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            },
+            {
+              "elapsed_us": 20837,
+              "stat_errno": 2,
+              "state": null,
+              "start_ticks": null,
+              "same_incarnation": null,
+              "ppid": null,
+              "uids": null,
+              "cwd_errno": 2
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "observed_retry_successes": [
+    {
+      "group": "pair-parallel-with-noop-exec-extra",
+      "iteration": 14,
+      "exit_code": 0,
+      "evidence": {
+        "test": "autoremove::tests::a_scratch_merge_check_is_removable_only_while_its_unpushed_commits_are_all_merges",
+        "scanner_pid": 80468,
+        "observed_pid": 81273,
+        "first_state": "R",
+        "first_start_ticks": 711423,
+        "first_ppid": 80468,
+        "operation": "cwd",
+        "errno": 2,
+        "guard_outcome": "exit-confirmed",
+        "waited_ms": 1,
+        "samples": [
+          {
+            "elapsed_us": 50,
+            "stat_errno": null,
+            "state": "Z",
+            "start_ticks": 711423,
+            "same_incarnation": true,
+            "ppid": 80468,
+            "uids": [
+              1000,
+              1000,
+              1000,
+              1000
+            ],
+            "cwd_errno": 2
+          },
+          {
+            "elapsed_us": 1257,
+            "stat_errno": null,
+            "state": "Z",
+            "start_ticks": 711423,
+            "same_incarnation": true,
+            "ppid": 80468,
+            "uids": [
+              1000,
+              1000,
+              1000,
+              1000
+            ],
+            "cwd_errno": 2
+          },
+          {
+            "elapsed_us": 5454,
+            "stat_errno": 2,
+            "state": null,
+            "start_ticks": null,
+            "same_incarnation": null,
+            "ppid": null,
+            "uids": null,
+            "cwd_errno": 2
+          },
+          {
+            "elapsed_us": 20646,
+            "stat_errno": 2,
+            "state": null,
+            "start_ticks": null,
+            "same_incarnation": null,
+            "ppid": null,
+            "uids": null,
+            "cwd_errno": 2
+          }
+        ]
+      }
+    },
+    {
+      "group": "pair-parallel-with-noop-exec-extra",
+      "iteration": 24,
+      "exit_code": 0,
+      "evidence": {
+        "test": "autoremove::tests::a_scratch_merge_check_is_removable_only_while_its_unpushed_commits_are_all_merges",
+        "scanner_pid": 96468,
+        "observed_pid": 97298,
+        "first_state": "R",
+        "first_start_ticks": 712398,
+        "first_ppid": 96468,
+        "operation": "cwd",
+        "errno": 2,
+        "guard_outcome": "exit-confirmed",
+        "waited_ms": 1,
+        "samples": [
+          {
+            "elapsed_us": 60,
+            "stat_errno": null,
+            "state": "Z",
+            "start_ticks": 712398,
+            "same_incarnation": true,
+            "ppid": 96468,
+            "uids": [
+              1000,
+              1000,
+              1000,
+              1000
+            ],
+            "cwd_errno": 2
+          },
+          {
+            "elapsed_us": 1300,
+            "stat_errno": null,
+            "state": "Z",
+            "start_ticks": 712398,
+            "same_incarnation": true,
+            "ppid": 96468,
+            "uids": [
+              1000,
+              1000,
+              1000,
+              1000
+            ],
+            "cwd_errno": 2
+          },
+          {
+            "elapsed_us": 5455,
+            "stat_errno": null,
+            "state": "Z",
+            "start_ticks": 712398,
+            "same_incarnation": true,
+            "ppid": 96468,
+            "uids": [
+              1000,
+              1000,
+              1000,
+              1000
+            ],
+            "cwd_errno": 2
+          },
+          {
+            "elapsed_us": 20599,
+            "stat_errno": 2,
+            "state": null,
+            "start_ticks": null,
+            "same_incarnation": null,
+            "ppid": null,
+            "uids": null,
+            "cwd_errno": 2
+          }
+        ]
+      }
+    }
+  ],
+  "final_targeted_adapter_tests": {
+    "passed": 5,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 384,
+    "log": "final-adapter-tests.log"
+  },
+  "zero_selected_probe": {
+    "log": "targeted-adapter-tests.log",
+    "selected": 0,
+    "treated_as_verification": false,
+    "correction": "procinfo::sys::tests selects five; final-adapter-tests.log"
+  },
+  "cli_core": [
+    {
+      "log": "final-private-cli.log",
+      "exit_code": 0,
+      "cleanup": "VERIFIED",
+      "doctor_exit_code": 0
+    },
+    {
+      "log": "final-restricted-cli.log",
+      "exit_code": 0,
+      "cleanup": "BLOCKED; files retained at unreadable PID 1",
+      "doctor_exit_code": 1
+    }
+  ],
+  "builds": {
+    "warnings": 0,
+    "test_log": "stat-evidence-build.log",
+    "cli_log": "final-cli-build.log"
+  },
+  "source_sha256": {
+    "crates/setu/src/procinfo_linux.rs": "602ec0c935996b75c8b223a39ee51f763d3fe66ce1b4a27eb48478cb152fa3fc",
+    "crates/setu/e2e/linux-cwd-repeats.py": "1726db3b56204b2de8bdf17f19ce45280671bedf367dcfe87e87f1dd893fa73e"
+  },
+  "binaries_sha256": {
+    "unchanged-tests": "7d2a9fb8d8e366f6cdf99d5fd1147cf5577c8481ef1115cd6533e4fa1eb2ba32",
+    "tests-diagnostic": "45cb6f1ba79647ae6bc60fee18e1713341583f1c51bb8a9b7908edce50bb9081",
+    "tests-patched": "2773a5b6ffb90d90109f5ad5ee944abc632ed49857d991837c311006b00c36e6",
+    "tests-stat-evidence": "c5310a072d92471bcf6a5283aa859bac6942831fe7410fa9da64256284084976",
+    "setu-final": "f7f3e7d70f2c9f12fc2e2aa0f86f727c9dc7eb86de5855609bb044f37466832e"
+  },
+  "logs_sha256": {
+    "targeted-adapter-tests.log": "7c03096aa289f2ce7fe5ab3b6b451bb2099f6672e42916532445ff902ac46813",
+    "stat-evidence-build.log": "912cb03e1f524ff64f9f72d0231ed7260bd69a1fd670f582929ada4afd414260",
+    "targeted-adapter-corrected-tests.log": "82787a3ad72d2be28e2e0c4634adb374051973a94804053cf594bd48e3dd9b69",
+    "final-cli-build.log": "c74c63435a04c0ca4e20e6500da8748811c6ad8e61d29b4b13bca7c56e04196f",
+    "cli-build.log": "1ae2c691edd1a9366a4d4019b6aff8c5eb0934abf7d9ab7ce1779fb1f9626d34",
+    "patched-build.log": "9f06b1c105fc45453438a7bd53543305650c540b6481d01759f6746a5ed017ed",
+    "final-restricted-cli.log": "ab76a27ad25073d22e87cd3532d4a1a36084304cb215bb4793fde3da930cd6e6",
+    "diagnostic-build.log": "ab984bbc1b739b4289793e4c56be1bcc6df164fc79d086957ed02768db424ff8",
+    "final-adapter-tests.log": "f27c8be1425965c0ed5203a316f2090aa9a4ad3c18c346934e9ac455cbacea00",
+    "final-private-cli.log": "2e9a2680f7f4cb722851d66850cb8d02a78575307640dd66ef5e60dbcd160bc1",
+    "proof-build.log": "4cbc21c049ed831dec80b98d09c7809be0a624fa83b96e40d1ce75351a819448"
+  },
+  "harness_failure_propagation": {
+    "prototype": "per-invocation libtest exit codes/counts retained; aggregate exit did not propagate failures",
+    "final": "propagates any fixture nonzero exit after retaining all receipts",
+    "failure_stub_exit_code": 1,
+    "log": "harness-failure-exit-check.jsonl",
+    "stub_is_not_product_verification": true
+  },
+  "unresolved": [
+    "Two early-phase failures explicitly reported cannot read process identity but lacked errno; no stat failure occurred in the later 120 detailed executions. Not reclassified or fixed speculatively.",
+    "One immutable-baseline fixture failure had no saved detailed error; it remains unclassified.",
+    "Historical transaction assertion from prior checkpoint not re-investigated by this narrow task."
+  ],
+  "not_run": [
+    "new full Rust suite",
+    "native macOS",
+    "native Windows",
+    "real WSL"
+  ],
+  "release_decision": "Full-parity NO-GO retained; targeted Linux availability fix only"
+}
