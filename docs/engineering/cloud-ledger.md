@@ -1,6 +1,7 @@
 # Setu engineering ledger
 
-Updated 2026-12-03. Implementation owner: Codex cloud session. Branch:
+Updated 2026-12-03. Implementation owner: Codex cloud session. Current Windows lane:
+`feat/windows-cli-core`, based on `646d257`; preserved reference branch:
 `feat/linux-cloud-core`, artifact builds from exact `cae57c2`, after `5ab8a51` / `dae34f3` / `1f18467`; installed/upstream baseline
 `cc099385580e703ea05a376d0921a95ef929f6ce` (v0.1.15).
 No push, PR, deployment, paid provisioning, workflow execution, Mac access/installation,
@@ -20,6 +21,31 @@ or Quivly change. Full-platform release decision: **NO-GO**.
 | P1: native platform outcomes, not cross-build parity | Platform/release owners, unassigned | [Matrix](platform-matrix.md) and [shortest native runner plan](native-runner-plan.md) cover macOS 26 arm64/Intel, Linux desktop/server, managed Linux, native Windows, real WSL. Mac/Windows/WSL unavailable; Windows Unix compile gaps and WSL host-writer proof remain. |
 | P1: stable process handles and log edge contracts | Linux/log owners, unassigned | Pidfd adoption and hostile/unknown process evidence need native qualification. Append-follow passed; rotation/rewrite capture is limited, multiline streaming refuses; snapshot redaction across tail boundaries needs review. |
 | P1: cloud builds for all supported/requested targets; separate compilation, format checks and native proof | Codex cloud | Exact `cae57c2`: 6 CLI target builds + universal Mac CLI container verified; Windows GNU/MSVC x64 and MSVC ARM64 checks fail with 155 source errors; SwiftUI app toolchain absent. Two musl builds retain one warning each. No Mac access or new runtime suite. [Build matrix](cloud-build-matrix.md). |
+| P1: a real Windows CLI without unsafe runtime stubs | Codex cloud implementation; native Windows/release owner unassigned | Explicit inspection-only x64 GNU and ARM64 gnullvm PE builds; real manifest/local override and Git inventory, nonzero runtime/mutation/cleanup refusal. Host contracts pass; native execution unavailable. Default Windows runtime compile remains blocked. [Capability scope and next acceptance](windows-inspection.md); exact final receipts accompany this lane. |
+
+## Windows inspection follow-up
+
+This separate lane preserves the six-target `cae57c2` archives and old evidence.
+It shares schema/repository code and adds small process/location/private-write
+boundaries, not a general platform rewrite. Read-only Windows builds require
+explicit `--no-default-features --features inspect-only`; normal Windows runtime
+builds deliberately fail. Doctor exits 1 and all cleanup/mutation/runtime commands
+refuse, including force/apply flags. Unknown Windows ownership/live use never
+becomes eligibility. This is a partial build outcome, not full Windows parity.
+
+Current host evidence: 56 inspection tests and 35 selected shared/default-Unix
+regression tests pass with zero warnings/ignored. The actual inspection CLI passes
+two unrelated disposable-repo contracts on Linux, including unchanged fixture
+hashes, dirty/locked retention, inert commands, local overrides, redirected Git
+environment and recorded owned-query timeout. Windows test harness compilation is
+not execution; POSIX-only fixture coverage is listed explicitly. The full Linux
+suite was not rerun and its historical failures remain unresolved.
+
+See [Windows capability matrix and native recipe](windows-inspection.md) and
+`windows-inspection-receipts.json` for final source/commands/hashes. Native Windows,
+macOS and real WSL remain unavailable/unqualified. No Mac, install, push, publish,
+workflow/settings change, paid runner or old Library helper retry. Full-platform
+release decision remains **NO-GO**.
 
 ## Exact `5ab8a51` checkpoint receipts (historical)
 

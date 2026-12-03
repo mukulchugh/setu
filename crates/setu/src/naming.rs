@@ -31,7 +31,7 @@ pub fn project_dir(repo: &Path) -> PathBuf {
 
 pub fn run_for(cfg: &ProjectConfig, worktree: &Path) -> String {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    if canon(worktree) == canon(&crate::worktree::main_dir(cfg)) { "main".into() }
+    if canon(worktree) == canon(&crate::repository::main_dir(cfg)) { "main".into() }
     else { run_name(&project_dir(&cfg.repo), worktree) }
 }
 

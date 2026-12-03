@@ -3,11 +3,27 @@
 use std::path::PathBuf;
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    #[cfg(windows)]
+    { std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default() }
+    #[cfg(unix)]
+    { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")) }
 }
 
 fn root_override() -> Option<PathBuf> {
-    std::env::var_os("SETU_HOME").map(PathBuf::from)
+    let explicit = std::env::var_os("SETU_HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    { explicit.or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Setu"))) }
+    #[cfg(unix)]
+    { explicit }
+}
+
+/// Windows callers must establish a location before inspecting host-local config paths.
+/// This is location evidence only, never proof that ACLs or ownership permit writes.
+#[cfg(windows)]
+pub fn require_inspection_root() -> anyhow::Result<PathBuf> {
+    let root = root_override().ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is missing; set SETU_HOME to an absolute data directory"))?;
+    if !root.is_absolute() { anyhow::bail!("Windows SETU_HOME/LOCALAPPDATA must be absolute; no settings read or written"); }
+    Ok(root)
 }
 
 /// `~/.config/setu`

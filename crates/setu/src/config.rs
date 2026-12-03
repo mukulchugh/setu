@@ -3,7 +3,7 @@
 
 use crate::model::{DiskItem, DiskKind, DiskStore, Install, ProcSpec, ProjectConfig, ResolvedProc, RunId, RunSpec, SetupStep, WorktreeCfg};
 use crate::presets::{self, RawItem};
-use crate::{naming, paths, recipes, worktree};
+use crate::{naming, paths, recipes, repository};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -254,7 +254,7 @@ fn convert_worktree(r: RawWorktree) -> Result<WorktreeCfg> {
     }
     let min_free = r.min_free.as_deref().map(parse_size).transpose().context("[worktree] min_free")?;
     for p in r.adopt.iter().chain(r.scratch.iter()) {
-        crate::worktree::validate_path_pattern(p).context("[worktree] adopt/scratch")?;
+        crate::repository::validate_path_pattern(p).context("[worktree] adopt/scratch")?;
     }
     Ok(WorktreeCfg { base: r.base, link: r.link, copy: r.copy, exclude: r.exclude, adopt: r.adopt, scratch: r.scratch, min_free })
 }
@@ -368,7 +368,7 @@ fn merge_recipes(cfg: &mut ProjectConfig, names: &[String], file: &Path, recipe_
     if names.is_empty() {
         return Ok(());
     }
-    let main = worktree::main_dir(cfg);
+    let main = repository::main_dir(cfg);
     for r in recipes::resolve(names, file, &main, &cfg.project, recipe_dir)? {
         for port in r.ports.into_keys() {
             if !cfg.ports.contains(&port) {
@@ -1052,8 +1052,8 @@ run = "bun worker {{literal}}"
         // `MAX_TOKENS = "50"` must not stop a project from loading; it is not a credential.
         let t = "project = \"p\"\nrepo = \"/r\"\ndomain = \"p.local\"\n[env]\nMAX_TOKENS = \"50\"\nAPI_TOKEN = \"12345\"\n";
         let cfg = parse_project(t, Path::new("p.toml")).unwrap();
-        assert!(!crate::env::looks_secret("MAX_TOKENS", &cfg.env["MAX_TOKENS"]));
-        assert!(crate::env::looks_secret("API_TOKEN", &cfg.env["API_TOKEN"]));
+        assert!(!crate::secret_keys::looks_secret("MAX_TOKENS", &cfg.env["MAX_TOKENS"]));
+        assert!(crate::secret_keys::looks_secret("API_TOKEN", &cfg.env["API_TOKEN"]));
     }
 
     #[test]

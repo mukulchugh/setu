@@ -1,11 +1,15 @@
 //! Versioned portable configuration, explicitly imported as a reviewed LOCAL snapshot.
 //! No repo auto-discovery or automatic trust; editing a clone never changes host policy.
-use crate::{config, globalcfg, paths, worktree};
+use crate::{config, repository};
+#[cfg(unix)]
+use crate::{globalcfg, paths};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::time::Duration;
+
 use toml::{Table, Value};
 
 const MANIFEST: &str = "setu.project.toml";
@@ -18,6 +22,13 @@ fn only(t: &Table, keys: &[&str], what: &str) -> Result<()> {
 fn parse(text: &str, what: &str) -> Result<Value> {
     // Parser error excerpts can include secret values. Describe the source, not its contents.
     toml::from_str(text).map_err(|_| anyhow!("invalid TOML in {what}"))
+}
+
+// A manifest is shared across hosts: backslashes, drive prefixes and NTFS streams
+// must not acquire a different meaning when a Unix-authored clone is inspected on Windows.
+fn portable_relative(path: &str) -> Result<()> {
+    if path.contains(['\\', ':']) { bail!("portable paths must use forward slashes without drive, UNC or stream syntax"); }
+    config::validate_disk_path(path)
 }
 
 fn portable(text: &str) -> Result<(String, Table)> {
@@ -36,12 +47,37 @@ fn portable(text: &str) -> Result<(String, Table)> {
             only(p, &["run", "port", "cwd", "autostart"], "proc")?;
             if let Some(cwd) = p.get("cwd") {
                 let cwd = cwd.as_str().ok_or_else(|| anyhow!("proc cwd must be relative"))?;
-                if cwd != "." { config::validate_disk_path(cwd).context("portable proc cwd")?; }
+                if cwd != "." { portable_relative(cwd).context("portable proc cwd")?; }
             }
         }
     }
-    if let Some(w) = out.get("worktree") { only(table(w, "worktree")?, &["base", "link", "copy", "exclude"], "portable worktree")?; }
-    if let Some(d) = out.get("disk") { only(table(d, "disk")?, &["item"], "portable disk")?; }
+    if let Some(w) = out.get("worktree") {
+        let w = table(w, "worktree")?;
+        only(w, &["base", "link", "copy", "exclude"], "portable worktree")?;
+        for key in ["link", "copy", "exclude"] {
+            if let Some(paths) = w.get(key).and_then(Value::as_array) {
+                for path in paths { if let Some(path) = path.as_str() { portable_relative(path)?; } }
+            }
+        }
+    }
+    if let Some(d) = out.get("disk") {
+        let d = table(d, "disk")?;
+        only(d, &["item"], "portable disk")?;
+        for item in d.get("item").and_then(Value::as_array).into_iter().flatten() {
+            for key in ["paths", "lockfiles"] {
+                for path in item.get(key).and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(path) = path.as_str() { portable_relative(path)?; }
+                }
+            }
+        }
+    }
+    if let Some(setup) = out.get("setup") {
+        for step in setup.get("step").and_then(Value::as_array).into_iter().flatten() {
+            for path in step.get("inputs").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(path) = path.as_str() { portable_relative(path)?; }
+            }
+        }
+    }
     if let Some(e) = t.get("environment") {
         let e = table(e, "environment")?;
         only(e, &["required"], "environment")?;
@@ -81,8 +117,7 @@ fn prepared(checkout: &Path, local: Option<&Path>) -> Result<(String, String)> {
     let bytes = std::fs::read_to_string(&source).context("reading setu.project.toml")?;
     let (name, mut out) = portable(&bytes)?;
     // Bind the common metadata directory, so ordinary clones and existing linked worktrees work.
-    let repo = worktree::git(&checkout, &["rev-parse", "--path-format=absolute", "--git-common-dir"], Duration::from_secs(10))?.text();
-    let repo = PathBuf::from(repo.trim()).canonicalize().context("resolving Git metadata")?;
+    let repo = repository::common_dir(&checkout)?;
     out.insert("repo".into(), Value::String(repo.to_string_lossy().into_owned()));
     if let Some(local) = local {
         // An override file is host input, never a second checked-in source of commands.
@@ -99,6 +134,8 @@ fn prepared(checkout: &Path, local: Option<&Path>) -> Result<(String, String)> {
 pub fn main(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     if !matches!(action, "inspect" | "import") { bail!("usage: setu project inspect|import <checkout> [--trust] [--overrides <local.toml>] [--replace]"); }
+    #[cfg(windows)]
+    if action == "import" { bail!("Windows project import is unavailable until private-file ACL publication is qualified; no settings written"); }
     let mut checkout = None;
     let mut local = None;
     let mut trust = false;
@@ -117,9 +154,20 @@ pub fn main(args: &[String]) -> Result<()> {
     let (name, body) = prepared(&checkout, local.as_deref())?;
     if action == "inspect" {
         print!("{body}");
-        println!("# No commands executed or settings written. Import requires --trust.");
+        #[cfg(all(unix, not(feature = "inspect-only")))]
+        println!("# No project commands executed or settings written. Import requires --trust.");
+        #[cfg(any(windows, feature = "inspect-only"))]
+        println!("# No project commands executed or settings written. Import is unavailable in the inspection CLI.");
         return Ok(());
     }
+    #[cfg(unix)]
+    { import_prepared(name, body, trust, replace) }
+    #[cfg(windows)]
+    { let _ = (name, body, trust, replace); bail!("Windows project import is unavailable; no settings written") }
+}
+
+#[cfg(unix)]
+fn import_prepared(name: String, body: String, trust: bool, replace: bool) -> Result<()> {
     if !trust { bail!("import requires --trust after inspecting commands and cleanup declarations; no settings written"); }
     let dest = paths::projects_dir().join(format!("{name}.toml"));
     if dest.exists() && !replace { bail!("project already registered; inspect it, then use --trust --replace to update explicitly"); }
@@ -152,6 +200,22 @@ mod tests {
             let e = portable(extra).unwrap_err().to_string();
             assert!(!e.contains("never-echo-this"));
         }
+    }
+    #[test]
+    fn portable_paths_have_one_meaning_across_unix_and_windows() {
+        for path in [r"C:\outside", r"..\outside", "C:/outside", r"\\server\share", "leaf:stream"] {
+            let t = format!("schema_version=1\nname='example'\n[procs.web]\nrun='never-executed'\ncwd='{path}'\n");
+            assert!(portable(&t).is_err());
+            let t = format!("schema_version=1\nname='example'\n[worktree]\nlink=['{path}']\n");
+            assert!(portable(&t).is_err());
+            for key in ["paths", "lockfiles"] {
+                let t = format!("schema_version=1\nname='example'\n[[disk.item]]\nname='cache'\n{key}=['{path}']\n");
+                assert!(portable(&t).is_err());
+            }
+            let t = format!("schema_version=1\nname='example'\n[[setup.step]]\nname='prepare'\nrun='never-executed'\ninputs=['{path}']\n");
+            assert!(portable(&t).is_err());
+        }
+        assert!(portable("schema_version=1\nname='example'\n[procs.web]\nrun='never-executed'\ncwd='src/web'\n").is_ok());
     }
     #[test]
     fn local_policy_overrides_portable_defaults_without_commands() {

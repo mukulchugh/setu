@@ -94,13 +94,8 @@ impl Scope {
 
 /// Case-insensitive: contains KEY, TOKEN, SECRET or PASSWORD; ends with PASS; is DATABASE_URL;
 /// ends with _DSN.
-pub fn is_secret_name(name: &str) -> bool {
-    let u = name.to_uppercase();
-    ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|p| u.contains(p))
-        || u.ends_with("PASS")
-        || u == "DATABASE_URL"
-        || u.ends_with("_DSN")
-}
+#[cfg(test)]
+use crate::secret_keys::is_secret_name;
 
 /// Preview of a value: first 3 + "…" + last 4 chars; `None` under 12 chars.
 pub fn mask(value: &str) -> Option<String> {
@@ -115,7 +110,7 @@ pub fn mask(value: &str) -> Option<String> {
 
 /// Secret values shorter than this cannot be redacted from logs without mangling ordinary text
 /// ("1" would rewrite every digit), so they are refused instead of being left unredacted.
-pub const MIN_SECRET_LEN: usize = 3;
+pub use crate::secret_keys::MIN_SECRET_LEN;
 
 /// Refuse a value that would be classified secret but is too short to redact. Empty is fine
 /// (there is nothing to leak).
@@ -131,9 +126,7 @@ pub fn check_redactable(name: &str, value: &str) -> Result<()> {
 
 /// Name-based guess: a secret-looking name with a value long enough to be a credential. A 1–2
 /// character value under such a name (`MAX_TOKENS=50`) is ordinary config, not a secret.
-pub fn looks_secret(name: &str, value: &str) -> bool {
-    is_secret_name(name) && value.chars().count() >= MIN_SECRET_LEN
-}
+pub use crate::secret_keys::looks_secret;
 
 pub struct Var {
     pub name: String,

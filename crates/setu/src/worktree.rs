@@ -128,9 +128,7 @@ pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, Exe
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
-    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
-        c.env_remove(k);
-    }
+    crate::repository::isolate_git_environment(&mut c);
     // Setu's own git calls never start background maintenance: `git fetch`/`commit` otherwise leave
     // a detached `git maintenance run --auto --detach` whose cwd is the worktree, which the
     // "processes" guard then counts as a live process in it (the suite's flaky failure).
@@ -370,10 +368,7 @@ fn rel_ok(p: &str) -> Result<()> {
 }
 
 /// Where the main worktree lives: `<project dir>/main`.
-pub fn main_dir(cfg: &ProjectConfig) -> PathBuf {
-    if cfg.repo.file_name().is_some_and(|n| n == ".git") { return cfg.repo.parent().unwrap_or(&cfg.repo).to_path_buf(); }
-    naming::project_dir(&cfg.repo).join("main")
-}
+pub use crate::repository::main_dir;
 
 /// Add `/<path>` lines to the repo's info/exclude (idempotent), so Setu's own symlinks never
 /// make a worktree look dirty.
@@ -615,28 +610,8 @@ pub fn create(
 /// `[worktree] adopt`/`scratch` patterns: absolute (or `~/`), no `..` or empty segments, `*` and
 /// `?` only within a segment (never `**`), a literal first segment, and two literal segments before
 /// any bare `*` segment, so no pattern can sweep up a whole home, volume or temp folder.
-pub fn validate_path_pattern(p: &str) -> Result<()> {
-    let body = p.strip_prefix("~/").map(|r| r.to_string()).or_else(|| p.strip_prefix('/').map(|r| r.to_string())).ok_or_else(|| anyhow!("pattern {p:?} must be absolute or start with ~/"))?;
-    let segs: Vec<&str> = body.split('/').collect();
-    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
-        bail!("pattern {p:?} has an empty, '.' or '..' segment");
-    }
-    if segs.iter().any(|s| s.contains("**")) {
-        bail!("pattern {p:?}: '**' is not supported; use '*' within one segment");
-    }
-    let wild = |s: &str| s.contains(['*', '?']);
-    if segs.len() < 2 || wild(segs[0]) {
-        bail!("pattern {p:?} needs a literal first segment and at least two segments");
-    }
-    // A segment of nothing but wildcards (`*`) needs two literal segments before it: `/tmp/*` or
-    // `~/*/x` would take in far more than intended, `/tmp/check-*` names what it means.
-    for (i, s) in segs.iter().enumerate() {
-        if !s.is_empty() && s.chars().all(|c| c == '*' || c == '?') && segs[..i].iter().filter(|x| !wild(x)).count() < 2 {
-            bail!("pattern {p:?}: a bare wildcard segment needs two literal segments before it");
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+pub use crate::repository::validate_path_pattern;
 
 /// One segment against a pattern segment with `*` (any run) and `?` (one character).
 fn seg_match(pat: &[char], s: &[char]) -> bool {
