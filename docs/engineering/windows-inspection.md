@@ -6,6 +6,31 @@ Cloud-only branch `feat/windows-cli-core`, based on documentation checkpoint
 not a Windows runtime port or a release qualification. Existing reference
 Linux/macOS archives and receipts remain separate and unchanged.
 
+Exact implementation/build source: **`7a105720db58b8a338e8a285106fefb82fe369c3`**.
+Subsequent receipt-only commits do not change its build inputs.
+
+| Cross-build artifact | Archive SHA-256 | Native execution |
+| --- | --- | --- |
+| x64 GNU inspection ZIP | `8f03b042da93cea3fbac21ce69c6a84aef15e448d90bed9a56a9b7379b761cda` | Not run |
+| ARM64 gnullvm inspection ZIP | `80c590ea239fe57164511b8ba8d8ec131e607200e49ae735c690a996289a9df7` | Not run |
+| Exact source tar.gz | `c274deed0b35ff7fad8d9420e3a7e26ba30a6c79958963ee93934b298af38ca7` | Source only |
+
+Both final PE builds exit 0 with zero warnings. Independent PE parsing and LLVM
+readobj confirm executable PE32+, AMD64 `0x8664` / ARM64 `0xaa64`, console subsystem,
+no non-system DLL names in the import tables, and empty certificate tables
+(unsigned). ZIP payload hashes match the original binaries. This is format/import
+verification, not native loader or dependency execution proof. MSVC type-check and
+x64 GNU test-harness cross-link pass; neither is an MSVC executable or native test run.
+
+Final exact-source Linux receipts: **56 / 0 / 0** inspection tests (passed / failed /
+ignored), **35 / 0 / 0** selected shared Unix tests (358 filtered explicitly), zero
+warnings. The two-repo CLI harness passes with identical fixture file hashes;
+its owned direct-child timeout completes in 10.011 seconds with that recorded
+incarnation no longer live. No full Linux suite was rerun. Every one of 47 old
+checksummed reference files matches, the original bundle still hashes to
+`eccb74d7a55dbf5606d3f49bd33ac09ccba41fd1bab1b8184d2e4a01b359c885`,
+and the reference checkout remains clean at `646d257`.
+
 ## Product boundary
 
 The reference Windows builds failed in 155 source locations across IPC, daemon,

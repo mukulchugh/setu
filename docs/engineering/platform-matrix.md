@@ -5,6 +5,10 @@ one Rust binary. This session verifies the restricted managed Linux x86_64 host 
 rootless Ubuntu 24.04 private PID/workspace scope. It cannot
 establish macOS, Windows, WSL, other Linux distributions, or Desktop parity.
 
+Windows build follow-up: [explicit inspection-only CLI](windows-inspection.md) now
+cross-builds real x64/ARM64 PEs from `7a10572`. Native Windows execution is still
+unavailable. The table's runtime/cleanup gaps remain; a CLI compile is not parity.
+
 Legend: **V** observed in this container; **I** implementation exists, other environment
 unqualified; **C** conditional/blocked (reason below); **D** Darwin-specific implementation;
 **G** missing adapter/outcome; **N** not tested. A fallback is identified, not represented
@@ -12,7 +16,7 @@ as equivalent functionality. All Linux evidence is scoped to its visible namespa
 
 | Shipped capability / user outcome | macOS | Linux desktop | Linux server | Managed ephemeral Linux | Windows native | WSL |
 | --- | --- | --- | --- | --- | --- | --- |
-| Global CLI, project-agnostic binary | D/N | I/N | I/N | V | G: Unix-only crate | I/N: Linux path, not Windows native |
+| Global CLI, project-agnostic binary | D/N | I/N | I/N | V | I/N: opt-in inspection CLI; G: full runtime | I/N: Linux path, not Windows native |
 | Install / one-command onboarding | D: Homebrew + launchd, N | I: local setup, manual binary install | I: same | V: local setup only | G | I/N |
 | Desktop UI, menus, notifications | D: SwiftUI, N | G; CLI fallback | G; CLI fallback | G; CLI fallback | G | G; CLI fallback |
 | Daemon, socket, durable single writer | D/N | I: Unix socket | I: Unix socket | V: foreground task | G: named-pipe/ACL adapter needed | I/N |
@@ -25,7 +29,7 @@ as equivalent functionality. All Linux evidence is scoped to its visible namespa
 | Ordinary clone and bare Git workflows | I/N: shared code changed | I/N | I/N | V: two normal clones; private-scope bare/cursor/cap CLI passed | G: build + path/process adapters | I/N: filesystem semantics need tests |
 | Create/list/adopt/path, protected main | I/N | I/N | I/N | V: create/list/path; adopt implementation, qualification incomplete | G | I/N |
 | Repo commands / setup / install / recipes | I/N | I/N | I/N | V: explicit setup/proc commands; legacy recipe tests; no new recipe auto-trust | G | I/N |
-| Portable schema, local overrides | I/N | I/N | I/N | V: explicit schema-1 snapshot import | G | I/N |
+| Portable schema, local overrides | I/N | I/N | I/N | V: explicit schema-1 snapshot import | I/N: inspection only; G: trusted import | I/N |
 | Automatic following / trust revocation | G: proposal only | G | G | G: snapshot remains fixed until explicit re-import | G | G |
 | Runtime env, profiles, secret redaction | D/local files, N | I/N | I/N | V: local secrets, API/CLI normal+follow redaction, no DB values; full profile tests separate | G: ACL + transport + process adapters | I/N: local permissions/interop need qualification |
 | Secrets at rest | private files; no encrypted-vault claim | private files, N | private files, N | V: private local layers/raw logs; ephemeral lifetime | G: ACL/vault decisions | N: Windows-readable mounts not qualified |
@@ -54,8 +58,10 @@ The strict unknown-coverage result added here is Linux-specific. Darwin still us
 existing best-effort libproc scan; unreadable/failed-enumeration handling needs a separate
 native review and qualification before claiming that same strict coverage contract there.
 
-Windows native does not currently compile: Unix sockets, fd-relative cleanup, POSIX
-signals/groups, modes, flock and shell assumptions occur throughout the crate. A Windows
+The full Windows runtime does not currently build; its default build fails explicitly.
+The opt-in inspection CLI excludes that unimplemented runtime. Unix sockets,
+fd-relative cleanup, POSIX signals/groups, modes, flock and shell assumptions still
+occur throughout the runtime. A Windows
 port needs named pipes with ACLs, process identity + Job Objects, native file identity and
 reparse-point-safe deletion, user-service/task ownership, shell selection, secret-file
 ACLs and memory-limit inspection. These are real gaps, not satisfied by a WSL build.

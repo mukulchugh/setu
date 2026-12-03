@@ -42,7 +42,13 @@ not execution; POSIX-only fixture coverage is listed explicitly. The full Linux
 suite was not rerun and its historical failures remain unresolved.
 
 See [Windows capability matrix and native recipe](windows-inspection.md) and
-`windows-inspection-receipts.json` for final source/commands/hashes. Native Windows,
+[exact receipts](windows-inspection-receipts.json) for final source/commands/hashes.
+Implementation/build SHA: `7a105720db58b8a338e8a285106fefb82fe369c3`.
+Final x64/ARM64 cross-builds, MSVC type-check and x64 test-harness cross-link pass
+with zero warnings. The 56/35 host test counts above are confirmed at this exact
+source; 358 default-runtime tests were explicitly filtered, not skipped as passed.
+All 47 old checksummed reference files and the original bundle still match;
+the reference checkout remains clean. Native Windows,
 macOS and real WSL remain unavailable/unqualified. No Mac, install, push, publish,
 workflow/settings change, paid runner or old Library helper retry. Full-platform
 release decision remains **NO-GO**.
