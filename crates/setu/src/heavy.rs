@@ -28,7 +28,7 @@ const POLL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------- memory state
 
-/// macOS memory state, from the same sysctls `memory_pressure` and `sysctl vm.swapusage` read.
+/// Darwin pressure/sysctls, or Linux available headroom under visible cgroup v2 limits.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MemState {
     /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
@@ -83,7 +83,14 @@ fn read_mem_state() -> MemState {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "heavy_linux.rs"]
+mod linux;
+
+#[cfg(target_os = "linux")]
+fn read_mem_state() -> MemState { linux::read() }
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn read_mem_state() -> MemState {
     MemState::default()
 }
@@ -113,6 +120,7 @@ pub fn mem_line(m: &MemState) -> String {
     if let Some(r) = m.ram {
         parts.push(format!("{} RAM", human_bytes(r)));
     }
+    if cfg!(target_os = "linux") { parts.push("Linux headroom: host + visible cgroup v2 limits".into()); }
     parts.join(", ")
 }
 
@@ -352,6 +360,7 @@ fn mem_json(m: &MemState) -> Value {
         "swap_used": m.swap_used,
         "swap_total": m.swap_total,
         "ram": m.ram,
+        "basis": if cfg!(target_os = "linux") { "host MemAvailable constrained by visible cgroup v2 memory limits; capacity-derived level, optional PSI" } else { "Darwin memory pressure and available memory" },
     })
 }
 
@@ -523,7 +532,7 @@ pub fn mem_main(args: &[String]) -> Result<()> {
         return Ok(());
     }
     println!("memory: {}", mem_line(&mem));
-    println!("footprint of readable processes: {}", human_bytes(rep.total));
+    println!("{} of readable processes: {}", if cfg!(target_os = "linux") { "RSS (shared pages may count more than once)" } else { "footprint" }, human_bytes(rep.total));
     let n = if all { usize::MAX } else { 12 };
     let section = |title: &str, v: &[Group]| {
         let sum: u64 = v.iter().map(|g| g.footprint).sum();

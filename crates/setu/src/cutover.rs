@@ -72,7 +72,7 @@ pub fn path_for(project: &str, which: Option<&str>) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("no project config named {project}"))?;
     let entries: Vec<WtEntry> = list_entries(&cfg.repo)?.into_iter().filter(|e| !e.prunable && e.path.is_dir()).collect();
     let pd = naming::project_dir(&cfg.repo);
-    let run_of = |e: &WtEntry| naming::run_name(&pd, &e.path);
+    let run_of = |e: &WtEntry| naming::run_for(cfg, &e.path);
     let which = which.map(str::trim).filter(|w| !w.is_empty());
     let hit = match which {
         None => entries.iter().find(|e| run_of(e) == "main").or(entries.first()),

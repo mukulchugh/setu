@@ -2,7 +2,9 @@
 
 # Setu
 
-Run every git worktree's app and its workers side by side, each at its own local URL. It runs entirely on your Mac and costs nothing: no Docker, no Cloudflare, no cloud account, no CI.
+For Linux desktops, servers and managed cloud tasks, see the [foreground cloud workflow](docs/engineering/cloud-mode.md): local setup, explicit versioned-project import, real Linux process supervision and container-aware memory admission. Cleanup refuses missing process evidence. The [platform matrix](docs/engineering/platform-matrix.md) separates verified outcomes, fallbacks and gaps across macOS, Linux, Windows native and WSL; full parity is not yet implemented.
+
+Run every git worktree's app and its workers side by side, each at its own local URL. Setu runs on your development machine or Linux task, with local state for that instance. The Mac installation includes Desktop integration; Linux uses the foreground CLI workflow above.
 
 ```
 http://my-feature.example.test   ->  my-feature's web app, its workers, its own ports

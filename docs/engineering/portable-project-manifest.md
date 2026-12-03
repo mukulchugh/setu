@@ -1,7 +1,11 @@
 # Portable project configuration: incremental design
 
-Status: proposed follow-up after cleanup and admission fixes; no runtime manifest loader
-is introduced in this patch. Owner of design: Codex cloud; implementation owner unassigned.
+Status: phased design. The Linux/cloud follow-up implements a limited schema-1 **explicit
+snapshot importer**, documented in [cloud mode](cloud-mode.md). That is not this complete
+proposal: automatic manifest following, runtime digest/trust revocation, recipe expansion
+and enforcement of required environment names remain unimplemented. Runtime commands still
+come from local registration TOML. Owner of the implemented subset: Codex cloud; remaining
+implementation ownership is unassigned.
 
 ## Verified current behavior
 
@@ -26,7 +30,8 @@ environment variable names, recipe names, and relative worktree defaults. Use a 
 filename so existing `.setu.json` metadata is not silently reinterpreted as executable
 configuration. Reject unknown schema versions and unknown fields with useful diagnostics.
 
-Proposed shape (illustrative, **not accepted by v0.1.15**):
+Proposed future shape (illustrative, **not accepted by v0.1.15 or the limited importer**;
+the current supported subset is in the cloud guide):
 
 ```toml
 schema_version = 1
@@ -95,6 +100,7 @@ background startup cannot become an execution bypass.
    secrets resolve locally; changing one repo cannot affect the other or host cleanup.
    Repeat with one old-style TOML registration to prove compatibility.
 
-The cloud sandbox in this patch verifies **today's** two-project local registration and
-that `.setu.json` is not the runtime loader. The future portable-manifest acceptance above
-remains unimplemented; it must not be reported as verified by that sandbox.
+The first cloud sandbox verified two-project local registration and inert `.setu.json`.
+The follow-up also verifies explicit schema-1 import, local overrides, two normal clones
+and real Linux servers. The future automatic-following/digest-based acceptance above is
+still unimplemented; it must not be reported as verified by either sandbox.

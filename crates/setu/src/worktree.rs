@@ -371,6 +371,7 @@ fn rel_ok(p: &str) -> Result<()> {
 
 /// Where the main worktree lives: `<project dir>/main`.
 pub fn main_dir(cfg: &ProjectConfig) -> PathBuf {
+    if cfg.repo.file_name().is_some_and(|n| n == ".git") { return cfg.repo.parent().unwrap_or(&cfg.repo).to_path_buf(); }
     naming::project_dir(&cfg.repo).join("main")
 }
 
@@ -678,7 +679,7 @@ pub fn adopt_check(cfg: &ProjectConfig, path: &Path) -> Result<(PathBuf, String)
     let want = path.canonicalize().with_context(|| format!("resolving {}", path.display()))?;
     let entries = worktree_entries(&cfg.repo)?;
     let hit = entries.iter().map(|(p, _)| canon(p)).find(|p| *p == want).ok_or_else(|| anyhow!("{} is not a worktree of {}", want.display(), cfg.project))?;
-    let run = naming::run_name(&naming::project_dir(&cfg.repo), &hit);
+    let run = naming::run_for(cfg, &hit);
     Ok((hit, run))
 }
 
@@ -709,6 +710,8 @@ pub struct GuardInput {
     pub fetch: Fact<()>,
     /// Processes whose cwd is inside the worktree.
     pub procs: Vec<i32>,
+    /// Missing process evidence is a hard guard, including under --force.
+    pub procs_error: Option<String>,
     /// Holder of a live claim.
     pub claim: Option<String>,
     /// Some(status) when Setu's run is not stopped.
@@ -734,6 +737,7 @@ pub fn guards(i: &GuardInput) -> Vec<Reason> {
         let list: Vec<String> = i.procs.iter().take(5).map(|p| p.to_string()).collect();
         add("processes", format!("{} process(es) have their working directory inside the worktree (pid {})", i.procs.len(), list.join(", ")));
     }
+    if let Some(e) = &i.procs_error { add("processes", format!("could not verify active use: {e}")); }
     if !i.force {
         match &i.dirty {
             Fact::Known(v) if !v.is_empty() => add("dirty", format!("{} uncommitted or untracked file(s), e.g. {}", v.len(), v.iter().take(3).cloned().collect::<Vec<_>>().join(", "))),
@@ -793,8 +797,14 @@ fn collect_facts_opt(wt: &Path, ctx: FactCtx, fetch: bool) -> GuardInput {
         Err(e) => Fact::Unknown(e.to_string()),
     };
     let me = std::process::id() as i32;
-    let procs = if ctx.skip_procs { Vec::new() } else { procinfo::pids_with_cwd_under(wt).into_iter().filter(|p| *p != me).collect() };
-    GuardInput { is_main: ctx.is_main, dirty, unpushed, fetch, procs, claim: ctx.claim, running: ctx.running, force: ctx.force }
+    // Linux must establish coverage even before stopping the run. Unknown proof must not
+    // create a pending removal that would then prevent an otherwise usable run restarting.
+    let checked = if ctx.skip_procs && !cfg!(target_os = "linux") { Ok(Vec::new()) } else { procinfo::checked_pids_with_cwd_under(wt) };
+    let (procs, procs_error) = match checked {
+        Ok(pids) => (if ctx.skip_procs { Vec::new() } else { pids.into_iter().filter(|p| *p != me).collect() }, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    GuardInput { is_main: ctx.is_main, dirty, unpushed, fetch, procs, procs_error, claim: ctx.claim, running: ctx.running, force: ctx.force }
 }
 
 // ---------------------------------------------------------------- archive selection
@@ -1123,7 +1133,7 @@ pub fn rm(ctx: &RmCtx) -> Result<RmOutcome> {
         }
         None => {
             if ctx.run == "main" {
-                let g = GuardInput { is_main: true, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], claim: None, running: None, force: ctx.force };
+                let g = GuardInput { is_main: true, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], procs_error: None, claim: None, running: None, force: ctx.force };
                 return Err(Refused(guards(&g)).into());
             }
             if !ctx.worktree.is_dir() {
@@ -1544,6 +1554,16 @@ pub struct RestoreOutcome {
     pub warnings: Vec<String>,
 }
 
+fn extract_archive(archive: &Path, destination: &Path) -> Result<()> {
+    let mut cmd = Command::new("tar");
+    // GNU tar -k errors on skipped existing members. Its skip mode preserves BSD tar's
+    // intended never-overwrite outcome, without treating a skipped file as a failed restore.
+    if cfg!(target_os = "linux") { cmd.arg("-xf").arg(archive).arg("--skip-old-files"); }
+    else { cmd.arg("-xkf").arg(archive); }
+    cmd.arg("--no-same-owner").arg("-C").arg(destination);
+    exec(cmd, TAR_TIMEOUT).map(|_| ()).map_err(|e| anyhow!("restoring {}: {e}", archive.display()))
+}
+
 /// Recreate a removed worktree from its kept branch and put the archived files back. Setup
 /// steps are not rerun (dependencies come back through the project's own install).
 pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) -> Result<RestoreOutcome> {
@@ -1618,9 +1638,7 @@ pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) ->
                         warnings.push(format!("{m} already exists in the restored worktree; the archived copy was not applied"));
                     }
                 }
-                let mut cmd = Command::new("tar");
-                cmd.arg("-xkf").arg(a).arg("--no-same-owner").arg("-C").arg(&path);
-                exec(cmd, TAR_TIMEOUT).map_err(|e| anyhow!("restoring {}: {e}", a.display()))?;
+                extract_archive(a, &path)?;
             }
         }
         None => warnings.push("nothing was archived for this removal; only the branch was restored".into()),
@@ -1780,7 +1798,7 @@ pub(crate) mod tests {
     }
 
     fn input() -> GuardInput {
-        GuardInput { is_main: false, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], claim: None, running: None, force: false }
+        GuardInput { is_main: false, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], procs_error: None, claim: None, running: None, force: false }
     }
 
     fn codes(i: &GuardInput) -> Vec<&'static str> {
@@ -1811,6 +1829,7 @@ pub(crate) mod tests {
             unpushed: Fact::Known(vec!["y".into()]),
             fetch: Fact::Unknown("z".into()),
             procs: vec![1],
+            procs_error: None,
             claim: Some("a".into()),
             running: Some("running".into()),
             force: false,
@@ -1826,11 +1845,13 @@ pub(crate) mod tests {
             unpushed: Fact::Known(vec!["y".into()]),
             fetch: Fact::Unknown("z".into()),
             procs: vec![1],
+            procs_error: None,
             claim: Some("a".into()),
             running: Some("running".into()),
             force: true,
         };
         assert_eq!(codes(&all), ["main", "claim", "running", "processes"]);
+        assert_eq!(codes(&GuardInput { force: true, procs_error: Some("unavailable procfs".into()), ..input() }), ["processes"]);
     }
 
     // ---- guards (facts from real repos)
@@ -2664,5 +2685,22 @@ pub(crate) mod tests {
         let out = exec(c, Duration::from_secs(30)).unwrap();
         assert!(t.elapsed() < Duration::from_secs(6), "waited {:?}", t.elapsed());
         assert_eq!(out.text().trim(), "hi");
+    }
+
+    #[test]
+    fn archive_extraction_preserves_existing_files_and_restores_missing_files() {
+        let f = fx("extract-compat");
+        let source = f.root.join("archive-source");
+        let destination = f.root.join("archive-destination");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("existing"), "archived original").unwrap();
+        fs::write(source.join("missing"), "restore me").unwrap();
+        fs::write(destination.join("existing"), "newer checkout content").unwrap();
+        let archive = f.root.join("compat.tar");
+        write_archive(&source, &[PathBuf::from("existing"), PathBuf::from("missing")], &archive).unwrap();
+        extract_archive(&archive, &destination).unwrap();
+        assert_eq!(fs::read_to_string(destination.join("existing")).unwrap(), "newer checkout content");
+        assert_eq!(fs::read_to_string(destination.join("missing")).unwrap(), "restore me");
     }
 }

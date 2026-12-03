@@ -19,9 +19,20 @@ pub fn fnv1a(s: &str) -> u64 {
 /// `~/workspace/quivly-app.git` -> `~/workspace/quivly-app`.
 pub fn project_dir(repo: &Path) -> PathBuf {
     match repo.file_name().and_then(|n| n.to_str()) {
+        Some(".git") => {
+            let checkout = repo.parent().unwrap_or(repo);
+            let name = checkout.file_name().unwrap_or_default().to_string_lossy();
+            checkout.with_file_name(format!("{name}.setu-worktrees"))
+        }
         Some(n) if n.len() > 4 && n.ends_with(".git") => repo.with_file_name(&n[..n.len() - 4]),
         _ => repo.to_path_buf(),
     }
+}
+
+pub fn run_for(cfg: &ProjectConfig, worktree: &Path) -> String {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if canon(worktree) == canon(&crate::worktree::main_dir(cfg)) { "main".into() }
+    else { run_name(&project_dir(&cfg.repo), worktree) }
 }
 
 pub fn run_name(project_dir: &Path, worktree: &Path) -> String {

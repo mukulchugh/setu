@@ -13,6 +13,10 @@ setu: run every worktree's app and workers at its own local URL
                                      one-time setup: login PATH, start at login, custom domains, Setu.app
   setu doctor [--json]            check every layer and print the exact fix
   setu daemon                     run the daemon in the foreground
+  setu project inspect <checkout>  preview versioned setu.project.toml; executes nothing
+  setu project import <checkout> --trust [--overrides <local.toml>] [--replace]
+                                     import a reviewed snapshot into local project config
+  setu url [run] [--direct]       print the routed URL or direct loopback web port
   setu up [path]                  start the run for a worktree (default: current dir)
   setu down [run]                 stop a run (default: the current worktree's)
   setu ls [--json]                list runs with URL, status and RAM
@@ -169,11 +173,15 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
             code => std::process::exit(code),
         },
         Some("mcp") => crate::mcp::run().await,
+        Some("app") if !cfg!(target_os = "macos") => bail!("Setu Desktop is currently macOS-only; use `setu ls`, `setu up`, `setu down`, `setu logs` and `setu url --direct` for the supported cloud CLI workflow"),
         Some("app") => crate::app::main(&args[1..]),
         Some("recipes") => crate::recipes::main(&args[1..]),
+        Some("project") => crate::project::main(&args[1..]),
+        Some("url") => crate::cloud::url(&args[1..]).await,
         Some("heavy") => crate::heavy::main(&args[1..]),
         Some("mem") => crate::heavy::mem_main(&args[1..]),
         Some("x") => bail!("`setu x` helpers are gone: a proc's run command now comes from a recipe; see `setu recipes ls`, and `setu doctor` for what to put in your config"),
+        Some("migrate") if !cfg!(target_os = "macos") => bail!("legacy launchd migration is macOS-only; on this platform inspect and import versioned repos with `setu project`; no migration was performed"),
         Some("migrate") => crate::migrate::main(&args[1..]),
         Some("up") => {
             let path = match args.get(1) {
@@ -544,40 +552,25 @@ async fn ls_cmd(args: &[String]) -> Result<()> {
 async fn logs(args: &[String]) -> Result<()> {
     let follow = args.iter().any(|a| a == "-f");
     let rest: Vec<&String> = args.iter().filter(|a| *a != "-f").collect();
+    if rest.len() > 2 { bail!("usage: setu logs [run] [proc] [-f]"); }
     let key = api::call(with_cmd("resolve", target(rest.first().copied())?)).await?;
-    let key = key.as_str().ok_or_else(|| anyhow!("no run"))?.to_string();
-    let dir = paths::logs_dir().join(&key);
-    // An on-demand proc that never ran has no log file: the daemon says it is off.
-    if let Some(proc) = rest.get(1) {
-        if !dir.join(format!("{proc}.log")).exists() {
-            if let Ok(out) = api::call(json!({ "cmd": "logs", "run": key, "proc": proc, "lines": 1 })).await {
-                if out["off"] == true {
-                    println!("{}", out["text"].as_str().unwrap_or(""));
-                    return Ok(());
-                }
-            }
+    let req = json!({ "cmd": "logs", "run": key, "proc": rest.get(1), "lines": 100 });
+    let mut previous: Vec<String> = Vec::new();
+    loop {
+        // The daemon reads current AND historical secrets and refuses unreadable layers.
+        // Never fall back to raw files, including when the daemon goes away during follow.
+        let out = api::call(req.clone()).await?;
+        let lines: Vec<String> = out["text"].as_str().unwrap_or("").lines().map(str::to_owned).collect();
+        let overlap = (0..=previous.len().min(lines.len())).rev()
+            .find(|n| previous[previous.len() - n..] == lines[..*n]).unwrap_or(0);
+        for line in &lines[overlap..] { println!("{line}"); }
+        if !follow || out["off"] == true { return Ok(()); }
+        previous = lines;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
         }
     }
-    let files: Vec<String> = match rest.get(1) {
-        Some(proc) => vec![dir.join(format!("{proc}.log")).display().to_string()],
-        None => std::fs::read_dir(&dir)
-            .map_err(|_| anyhow!("no logs yet for {key}"))?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("log"))
-            .map(|p| p.display().to_string())
-            .collect(),
-    };
-    let mut cmd = std::process::Command::new("tail");
-    cmd.arg("-n").arg("100");
-    if follow {
-        cmd.arg("-F");
-    }
-    let status = cmd.args(&files).status()?;
-    if !status.success() && !follow {
-        bail!("tail failed");
-    }
-    Ok(())
 }
 
 async fn env(args: &[String]) -> Result<()> {
@@ -736,8 +729,12 @@ async fn disk(args: &[String]) -> Result<()> {
         let apply = flag("--apply");
         let out = api::call(json!({ "cmd": "disk.clean", "apply": apply, "include_unmanaged": flag("--include-unmanaged") })).await?;
         let items = out["items"].as_array().cloned().unwrap_or_default();
+        let blocked = out["blocked"].as_array().cloned().unwrap_or_default();
+        for item in &blocked {
+            println!("  kept  {}  ({})", item["path"].as_str().unwrap_or(""), item["reason"].as_str().unwrap_or("active-use evidence is unavailable"));
+        }
         if items.is_empty() {
-            println!("nothing to clean: no stopped run has items past their policy");
+            println!("{}", if blocked.is_empty() { "nothing to clean: no stopped run has items past their policy" } else { "nothing removed: the listed safety or policy checks kept these files" });
             return Ok(());
         }
         let mut est: u64 = 0;
@@ -820,6 +817,7 @@ async fn disk(args: &[String]) -> Result<()> {
 }
 
 async fn setup_cmd(args: &[String]) -> Result<()> {
+    if crate::cloud::enabled() { return crate::cloud::setup(args); }
     use crate::setup::{self, Layout, RealSys};
     let flag = |f: &str| args.iter().any(|a| a == f);
     if flag("--undo") {
@@ -930,6 +928,7 @@ async fn ensure_ready(say: &mut dyn FnMut(&str)) -> Result<()> {
     if api::daemon_up() {
         return Ok(());
     }
+    if crate::cloud::enabled() { bail!("cloud daemon is not running; run `setu setup`, then `setu daemon` under your task supervisor or in another terminal (no login service is installed)"); }
     agent_guard()?;
     if with_real_ctx(|ctx| crate::onboard::ensure_daemon(ctx, say))?? == crate::onboard::Ensure::SetUp {
         doctor_summary(say).await;
@@ -958,6 +957,11 @@ async fn doctor_summary(say: &mut dyn FnMut(&str)) {
 
 /// Bare `setu`: first run sets everything up and says what to do next; afterwards it lists runs.
 async fn bare() -> Result<()> {
+    if crate::cloud::enabled() {
+        if api::daemon_up() { return ls_cmd(&[]).await; }
+        println!("Setu cloud CLI: run `setu setup`, review/import a project, and run `setu daemon` in a foreground task. See `setu help`.");
+        return Ok(());
+    }
     if with_real_ctx(|ctx| !crate::onboard::installed(&ctx.layout))? {
         agent_guard()?;
         let mut say = |l: &str| println!("{l}");
@@ -984,6 +988,7 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
         .await
         .ok()
         .and_then(|v| v["version"].as_str().map(String::from));
+    if crate::cloud::enabled() { return crate::cloud::doctor(daemon_ping, &gcfg); }
     let launch_agent_loaded = sys
         .run("launchctl", &["print", &format!("gui/{}/{LABEL}", sys.uid())])
         .map(|(code, _)| code == 0)

@@ -12,7 +12,11 @@ fn root_override() -> Option<PathBuf> {
 
 /// `~/.config/setu`
 pub fn config_dir() -> PathBuf {
-    root_override().map(|r| r.join("config")).unwrap_or_else(|| home().join(".config/setu"))
+    root_override().map(|r| r.join("config")).unwrap_or_else(|| {
+        if cfg!(target_os = "linux") {
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join("setu")
+        } else { home().join(".config/setu") }
+    })
 }
 
 /// `~/.config/setu/projects/<project>.toml`
@@ -27,7 +31,13 @@ pub fn env_dir() -> PathBuf {
 
 /// `~/Library/Application Support/Setu`: `setu.db` and the socket.
 pub fn state_dir() -> PathBuf {
-    root_override().map(|r| r.join("state")).unwrap_or_else(|| home().join("Library/Application Support/Setu"))
+    root_override().map(|r| r.join("state")).unwrap_or_else(|| {
+        let legacy = home().join("Library/Application Support/Setu");
+        if cfg!(target_os = "linux") && !legacy.join("setu.db").exists() {
+            let root = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".local/state"));
+            root.join("setu")
+        } else { legacy }
+    })
 }
 
 /// `~/.local/share/setu/archive/<project>/<run>/<ts>.tar`
@@ -42,7 +52,7 @@ pub fn socket_path() -> PathBuf {
 
 /// `~/Library/Logs/Setu/<project>/<run>/<proc>.log`
 pub fn logs_dir() -> PathBuf {
-    root_override().map(|r| r.join("logs")).unwrap_or_else(|| home().join("Library/Logs/Setu"))
+    root_override().map(|r| r.join("logs")).unwrap_or_else(|| if cfg!(target_os = "linux") { state_dir().join("logs") } else { home().join("Library/Logs/Setu") })
 }
 
 /// Expand a leading `~/`.

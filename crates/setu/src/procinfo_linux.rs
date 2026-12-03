@@ -1,0 +1,151 @@
+//! Linux process adapter. Identity is boot time + /proc start ticks, never PID alone.
+use super::Ident;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+pub const PROC_PGRP_ONLY: u32 = 2;
+pub const PROC_PPID_ONLY: u32 = 6;
+
+struct Stat { state: char, ppid: i32, pgid: i32, ticks: u64, rss: u64, flags: u64 }
+
+fn parse_stat(text: &str) -> Option<Stat> {
+    // comm can contain spaces and parentheses; fields after the LAST closing paren are stable.
+    let (_, fields) = text.rsplit_once(") ")?;
+    let f: Vec<_> = fields.split_whitespace().collect();
+    Some(Stat { state: f.first()?.chars().next()?, ppid: f.get(1)?.parse().ok()?, pgid: f.get(2)?.parse().ok()?,
+        flags: f.get(6)?.parse().ok()?, ticks: f.get(19)?.parse().ok()?, rss: f.get(21)?.parse().ok()? })
+}
+
+fn stat(pid: i32) -> Option<Stat> {
+    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn live(s: &Stat) -> bool { !matches!(s.state, 'Z' | 'X') }
+pub fn is_zombie(pid: i32) -> bool { stat(pid).is_some_and(|s| !live(&s)) }
+
+fn incarnation(ticks: u64) -> Option<u64> {
+    static UNITS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let &(boot, hz) = UNITS.get_or_init(|| {
+        let boot = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ").and_then(|s| s.parse::<u64>().ok()))?;
+        // SAFETY: sysconf only reads a system constant.
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|h| *h > 0)?;
+        Some((boot, hz))
+    }).as_ref()?;
+    boot.checked_mul(1_000_000)?.checked_add(ticks.checked_mul(1_000_000)? / hz)
+}
+
+pub fn ident(pid: i32) -> Option<Ident> {
+    let s = stat(pid).filter(live)?;
+    Some(Ident { ppid: s.ppid, pgid: s.pgid, start: incarnation(s.ticks)? })
+}
+pub fn start_time(pid: i32) -> Option<u64> { ident(pid).map(|i| i.start) }
+pub fn cwd(pid: i32) -> Option<PathBuf> { std::fs::read_link(format!("/proc/{pid}/cwd")).ok() }
+pub fn exe_path(pid: i32) -> Option<String> { Some(std::fs::read_link(format!("/proc/{pid}/exe")).ok()?.to_string_lossy().into_owned()) }
+pub fn exe_name(pid: i32) -> Option<String> { Some(Path::new(&exe_path(pid)?).file_name()?.to_string_lossy().into_owned()) }
+pub fn footprint(pid: i32) -> Option<u64> {
+    let s = stat(pid).filter(live)?;
+    // Linux reports RSS, not Darwin's physical footprint. Shared pages can count more than once.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    s.rss.checked_mul(page)
+}
+
+fn pids(root: &Path) -> Result<Vec<i32>, String> {
+    let entries = std::fs::read_dir(root).map_err(|_| "cannot enumerate procfs; cleanup requires a readable /proc".to_string())?;
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.map_err(|_| "procfs enumeration failed".to_string())?;
+        if let Some(p) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()).filter(|p| *p > 0) { out.push(p); }
+    }
+    Ok(out)
+}
+pub fn all_pids() -> Vec<i32> { pids(Path::new("/proc")).unwrap_or_default() }
+pub fn list(kind: u32, arg: i32) -> Vec<i32> {
+    all_pids().into_iter().filter(|p| stat(*p).is_some_and(|s| live(&s) && match kind {
+        PROC_PGRP_ONLY => s.pgid == arg, PROC_PPID_ONLY => s.ppid == arg, _ => false,
+    })).collect()
+}
+
+/// Strict active-use proof. Permission errors and unreadable live processes are unknown,
+/// not an empty list. Namespace visibility is a documented scope, not host-wide isolation.
+pub(super) fn checked_cwds(root: &Path, dir: &Path) -> Result<Vec<i32>, String> {
+    if root == Path::new("/proc") && std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft")) {
+        return Err("WSL cannot prove Windows-host process use; keep files until the Windows active-use adapter is qualified".into());
+    }
+    let dir = dir.canonicalize().map_err(|_| "cannot resolve the worktree for process inspection".to_string())?;
+    let mut found = Vec::new();
+    let processes = pids(root)?;
+    if root == Path::new("/proc") && !processes.contains(&(std::process::id() as i32)) {
+        return Err("procfs does not cover the current PID namespace; cleanup is unavailable".into());
+    }
+    for pid in processes {
+        let base = root.join(pid.to_string());
+        let read = || std::fs::read_to_string(base.join("stat"));
+        let first = match read() {
+            Ok(s) => parse_stat(&s).ok_or_else(|| format!("cannot parse process identity for pid {pid}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(format!("cannot read process identity for pid {pid}")),
+        };
+        if !live(&first) || first.flags & 0x0020_0000 != 0 { continue; } // PF_KTHREAD has no userspace cwd
+        let cwd = match std::fs::read_link(base.join("cwd")) {
+            Ok(c) => c,
+            Err(_) => {
+                let vanished = matches!(std::fs::metadata(&base), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                if vanished || read().ok().and_then(|s| parse_stat(&s)).is_some_and(|s| !live(&s)) { continue; }
+                return Err(format!("cannot read cwd for live pid {pid}; use an inspectable, private PID namespace for cleanup"));
+            }
+        };
+        let second = match read() {
+            Ok(s) => parse_stat(&s).ok_or_else(|| format!("cannot recheck pid {pid}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(format!("cannot recheck pid {pid}")),
+        };
+        if first.ticks != second.ticks { return Err("process table changed during inspection; retry cleanup".into()); }
+        if cwd.starts_with(&dir) { found.push(pid); }
+    }
+    Ok(found)
+}
+
+/// Match LISTEN socket inodes owned by this PID, in this PID's network namespace.
+pub fn listening_ports(pid: i32) -> Vec<u16> {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    let sockets: BTreeSet<String> = fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter_map(|p| p.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_owned)).collect();
+    let mut ports = BTreeSet::new();
+    for name in ["tcp", "tcp6"] {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{name}")) else { continue };
+        for line in text.lines().skip(1) {
+            let f: Vec<_> = line.split_whitespace().collect();
+            if f.get(3) != Some(&"0A") || !f.get(9).is_some_and(|inode| sockets.contains(*inode)) { continue; }
+            if let Some(p) = f.get(1).and_then(|s| s.rsplit_once(':')).and_then(|(_, p)| u16::from_str_radix(p, 16).ok()) { ports.insert(p); }
+        }
+    }
+    ports.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn identifies_self_and_its_listener() {
+        let pid = std::process::id() as i32;
+        let i = ident(pid).expect("Linux process identity");
+        assert_eq!(i.ppid, unsafe { libc::getppid() });
+        assert_eq!(i.start, start_time(pid).unwrap());
+        assert!(cwd(pid).is_some() && footprint(pid).is_some_and(|n| n > 0));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(listening_ports(pid).contains(&listener.local_addr().unwrap().port()));
+    }
+    #[test]
+    fn missing_cwd_is_unknown_and_missing_procfs_is_not_empty() {
+        let root = std::env::temp_dir().join(format!("setu-proc-fixture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("123")).unwrap();
+        let mut fields = vec!["0"; 22]; fields[0] = "S"; fields[19] = "42";
+        std::fs::write(root.join("123/stat"), format!("123 (name with ) parentheses) {}", fields.join(" "))).unwrap();
+        assert!(checked_cwds(&root, &root).unwrap_err().contains("cannot read cwd"));
+        std::os::unix::fs::symlink(&root, root.join("123/cwd")).unwrap();
+        assert_eq!(checked_cwds(&root, &root).unwrap(), vec![123]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(checked_cwds(&root, Path::new("/tmp")).is_err());
+    }
+}

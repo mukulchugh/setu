@@ -686,7 +686,7 @@ impl Daemon {
             Ok((cfg.clone(), wt))
         })
         .await??;
-        let run = naming::run_name(&naming::project_dir(&cfg.repo), &worktree);
+        let run = naming::run_for(&cfg, &worktree);
         let me = Arc::clone(self);
         let (c2, w2, r2) = (cfg.clone(), worktree.clone(), run.clone());
         let (k, _) = tokio::task::spawn_blocking(move || me.register(&c2, &w2, &r2)).await??;
@@ -1458,7 +1458,7 @@ impl Daemon {
         let configs = self.lock().configs.clone();
         let (cfg, worktree) = naming::find_worktree(&configs, path)?
             .ok_or_else(|| anyhow!("{} is not inside a configured worktree", path.display()))?;
-        let run = naming::run_name(&naming::project_dir(&cfg.repo), &worktree);
+        let run = naming::run_for(&cfg, &worktree);
         Ok(format!("{}/{run}", cfg.project))
     }
 
@@ -1775,10 +1775,13 @@ impl Daemon {
             let policy = disk::Policy { measure: !apply, measure_deps: false, include_unmanaged };
             let now = disk::now_secs();
             let mut done = Vec::new();
+            let mut blocked = Vec::new();
             let mut freed_total: i64 = 0;
             for (cfg, wt) in all_worktrees(&db, &configs, &runs) {
                 // Deepest paths first, so a nested item (.next/dev/cache) goes before its parent (.next/dev).
-                let mut eligible: Vec<_> = disk::candidates(&cfg, &wt, policy, now).into_iter().filter(|c| c.eligible).collect();
+                let candidates = disk::candidates(&cfg, &wt, policy, now);
+                blocked.extend(candidates.iter().filter(|c| !c.eligible).map(|c| json!({ "run": c.run, "path": c.path, "reason": c.reason })));
+                let mut eligible: Vec<_> = candidates.into_iter().filter(|c| c.eligible).collect();
                 eligible.sort_by_key(|c| std::cmp::Reverse(c.path.components().count()));
                 #[cfg(test)]
                 if let Some(h) = me.clean_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1800,7 +1803,7 @@ impl Daemon {
                     }
                 }
             }
-            Ok(json!({ "applied": apply, "items": done, "freed_bytes": freed_total }))
+            Ok(json!({ "applied": apply, "items": done, "blocked": blocked, "freed_bytes": freed_total }))
         })
         .await?
     }
@@ -2361,9 +2364,8 @@ pub fn redact(text: &str, secrets: &[(String, String)]) -> String {
 fn all_worktrees(db: &Db, configs: &[ProjectConfig], runs: &BTreeMap<String, RunRecord>) -> Vec<(ProjectConfig, disk::WorktreeInfo)> {
     let mut out = Vec::new();
     for cfg in configs {
-        let pdir = naming::project_dir(&cfg.repo);
         for wt in naming::list_worktrees(&cfg.repo).unwrap_or_default() {
-            let run = naming::run_name(&pdir, &wt);
+            let run = naming::run_for(cfg, &wt);
             let rec = runs.get(&format!("{}/{run}", cfg.project));
             out.push((
                 cfg.clone(),
@@ -2612,6 +2614,11 @@ pub fn port_holder(port: u16) -> Option<String> {
 /// (IPv4 and IPv6 sockets, so both work as with v1's Caddy; loopback-only peers
 /// are enforced by the proxy) and fall back to loopback :7777 on both 127.0.0.1 and ::1.
 async fn bind_proxy() -> Result<(Vec<tokio::net::TcpListener>, &'static str, u16, globalcfg::ProxyBinding)> {
+    if crate::cloud::enabled() {
+        let port = globalcfg::GlobalConfig::load()?.proxy_port.unwrap_or(globalcfg::FALLBACK_PROXY_PORT);
+        let ls = crate::proxy::bind_loopback(port).with_context(|| format!("binding cloud proxy on 127.0.0.1:{port}; choose a free proxy_port in local config"))?;
+        return Ok((ls, "127.0.0.1", port, globalcfg::ProxyBinding { port, fallback_reason: None }));
+    }
     if let Some(p) = globalcfg::GlobalConfig::load().ok().and_then(|c| c.proxy_port) {
         let (ls, ip) = if p < 1024 {
             (crate::proxy::bind_wildcard(p).with_context(|| format!("binding the proxy on port {p}"))?, "*")
@@ -2701,19 +2708,21 @@ pub async fn run() -> Result<i32> {
     let dns_port = crate::globalcfg::GlobalConfig::load().map(|c| c.dns_port).unwrap_or(15353);
     let domains = dns_domains();
     domains_refresh(&daemon.lock().configs);
-    tokio::spawn(async move {
-        if let Err(e) = crate::dns::serve(dns_port, domains).await {
-            eprintln!("setu: DNS on 127.0.0.1:{dns_port} unavailable: {e:#}");
-        }
-    });
+    if !crate::cloud::enabled() {
+        tokio::spawn(async move {
+            if let Err(e) = crate::dns::serve(dns_port, domains).await {
+                eprintln!("setu: DNS on 127.0.0.1:{dns_port} unavailable: {e:#}");
+            }
+        });
+    }
     eprintln!("setu daemon: proxy on http://{bind_ip}:{proxy_port}, socket {}", paths::socket_path().display());
     // Serving now: bring an installed Setu.app up to the bundled version (never quits or opens it).
     let app_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
+    if !crate::cloud::enabled() {
         let pending = app_pending.clone();
         tokio::spawn(async move { pending.store(update_app(true).await, std::sync::atomic::Ordering::SeqCst) });
     }
-    let watch = crate::selfupdate::Watch::from_env();
+    let watch = (!crate::cloud::enabled()).then(crate::selfupdate::Watch::from_env).flatten();
     if let Some(w) = &watch {
         eprintln!("setu daemon: watching {} for an upgrade", w.path().display());
     }
@@ -2800,13 +2809,17 @@ pub async fn run() -> Result<i32> {
     }
     // An upgrade restart (the binary was replaced) never stops dev servers, whatever
     // `stop_runs_on_exit` says: the next daemon adopts them.
-    if exit_code == 0 && globalcfg::GlobalConfig::load().is_ok_and(|c| c.stop_runs_on_exit) {
+    let mut shutdown_failed = false;
+    if exit_code == 0 && (crate::cloud::enabled() || globalcfg::GlobalConfig::load().is_ok_and(|c| c.stop_runs_on_exit)) {
         eprintln!("setu daemon: stopping Setu-started runs (stop_runs_on_exit)");
         for k in daemon.running_keys() {
             if daemon.is_external_run(&k) {
                 continue;
             }
-            let _ = daemon.stop(&k, RunStatus::Stopped).await;
+            if let Err(e) = daemon.stop(&k, RunStatus::Stopped).await {
+                eprintln!("setu: could not stop owned run {k}: {e:#}");
+                shutdown_failed = true;
+            }
         }
     } else {
         eprintln!("setu daemon: exiting; running dev servers stay up and are adopted by the next daemon");
@@ -2817,6 +2830,7 @@ pub async fn run() -> Result<i32> {
     }
     let _ = std::fs::remove_file(globalcfg::proxy_binding_path());
     let _ = std::fs::remove_file(paths::socket_path());
+    if crate::cloud::enabled() && shutdown_failed { bail!("foreground shutdown could not stop every owned run; the task supervisor must reap the task namespace"); }
     Ok(exit_code)
 }
 
