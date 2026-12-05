@@ -6,6 +6,7 @@ use crate::globalcfg;
 use crate::claims;
 use crate::config;
 use crate::deps;
+use crate::store_prune;
 use crate::worktree;
 use crate::model::{self, Lookup, ProjectConfig, RunId, RunRecord, RunSpec, RunStatus, Routes};
 use crate::disk;
@@ -1893,6 +1894,59 @@ impl Daemon {
     }
 
     /// `disk.clean`: delete eligible items (or list them when `apply` is false).
+    /// `disk.prune`: preview, or with `apply` remove, a shared store's unused entries. Only a
+    /// store that declares `prune` qualifies. Every worktree of every project that uses the store
+    /// (same path) counts as a user; anything unreadable, or a running install, stops it.
+    pub async fn disk_prune(self: &Arc<Self>, actor: String, name: String, apply: bool) -> Result<Value> {
+        let (configs, _) = self.snapshot();
+        tokio::task::spawn_blocking(move || -> Result<Value> {
+            let st = configs.iter().flat_map(|c| c.stores.iter()).find(|s| s.name == name).cloned().ok_or_else(|| anyhow!("no project declares a store named {name:?}"))?;
+            match st.prune {
+                Some(crate::model::StorePrune::BunLockfiles) => {}
+                None => bail!("store {name:?} declares no prune method, so it is only watched"),
+            }
+            if !std::fs::symlink_metadata(&st.path).is_ok_and(|m| m.is_dir()) {
+                bail!("{} is not a directory (or is a symlink); nothing to prune", st.path.display());
+            }
+            let root = st.path.canonicalize()?;
+            let mut worktrees = Vec::new();
+            for c in configs.iter().filter(|c| c.stores.iter().any(|s| s.path == st.path)) {
+                worktrees.extend(naming::list_worktrees(&c.repo).with_context(|| format!("listing {}'s worktrees, which may use the store", c.project))?);
+            }
+            if let Some(what) = store_prune::bun_busy() {
+                bail!("{what}; prune again when it finishes");
+            }
+            let (in_use, lockfiles) = store_prune::in_use(&worktrees).map_err(|e| anyhow!("{e}; nothing was removed"))?;
+            if lockfiles == 0 {
+                bail!("no bun.lock in any of {} worktrees, so nothing shows which versions are in use", worktrees.len());
+            }
+            let now = disk::now_secs();
+            let plan = store_prune::plan(store_prune::bun_entries(&root)?, &in_use, now, store_prune::MIN_AGE_SECS);
+            let (logical, private) = plan.remove.iter().fold((0u64, 0u64), |(l, p), e| {
+                let s = disk_measure::measure(&e.dir);
+                (l + s.logical, p + s.private)
+            });
+            let summary = json!({
+                "store": name, "path": root, "worktrees": worktrees.len(), "lockfiles": lockfiles,
+                "remove": plan.remove.len(), "kept_in_use": plan.kept_in_use, "kept_recent": plan.kept_recent,
+                "min_age_days": store_prune::MIN_AGE_SECS / 86_400, "logical": logical, "private": private,
+                "sample": plan.remove.iter().take(20).map(|e| e.package.clone()).collect::<Vec<_>>(),
+            });
+            if !apply {
+                return Ok(json!({ "applied": false, "plan": summary }));
+            }
+            // Lockfiles are read again right before removing; `apply` re-checks each entry.
+            let (fresh, _) = store_prune::in_use(&worktrees).map_err(|e| anyhow!("{e}; nothing was removed"))?;
+            let before = disk::free_bytes(&root);
+            let done = store_prune::apply(&root, &plan, &fresh, now, store_prune::MIN_AGE_SECS, &store_prune::bun_busy);
+            let freed = disk::free_bytes(&root) as i64 - before as i64;
+            worktree::audit(&actor, None, "disk-prune", &name, json!({ "removed": done.removed, "kept": done.kept.len(), "stopped": done.stopped, "freed_bytes": freed, "planned": plan.remove.len() }));
+            let kept: Vec<Value> = done.kept.iter().take(20).map(|(p, why)| json!({ "path": p, "reason": why })).collect();
+            Ok(json!({ "applied": true, "plan": summary, "removed": done.removed, "kept": kept, "kept_total": done.kept.len(), "stopped": done.stopped, "freed_bytes": freed }))
+        })
+        .await?
+    }
+
     pub async fn disk_clean(self: &Arc<Self>, apply: bool, include_unmanaged: bool) -> Result<Value> {
         let (configs, runs) = self.snapshot();
         let db = self.db.clone();
@@ -3120,6 +3174,26 @@ mod tests {
 
     fn status(f: &Fx) -> RunStatus {
         f.d.lock().state.runs[&f.k].status
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disk_prune_needs_a_declared_prune_method_and_a_real_store() {
+        let sb = sandbox();
+        let store = sb.dir.join("bun-store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(paths::projects_dir()).unwrap();
+        let watch_only = format!("project = \"a\"\nrepo = \"/nonexistent/a.git\"\ndomain = \"a.local\"\npreset = []\n[[disk.store]]\nname = \"watched\"\npath = '{}'\n", store.display());
+        let prunable = format!("project = \"b\"\nrepo = \"/nonexistent/b.git\"\ndomain = \"b.local\"\npreset = []\n[[disk.store]]\nname = \"bun-cache\"\npath = '{}'\nprune = \"bun-lockfiles\"\n", sb.dir.join("missing").display());
+        std::fs::write(paths::projects_dir().join("a.toml"), watch_only).unwrap();
+        std::fs::write(paths::projects_dir().join("b.toml"), prunable).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let d = Daemon::new(tx).unwrap();
+        for (name, want) in [("nope", "no project declares a store named"), ("watched", "declares no prune method"), ("bun-cache", "is not a directory")] {
+            let e = d.disk_prune("test".into(), name.into(), true).await.unwrap_err().to_string();
+            assert!(e.contains(want), "{name}: {e}");
+        }
+        assert!(store.is_dir());
+        drop(sb);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4509,7 +4583,11 @@ while True:
         let (sb, d, k, port, wt) = web_fixture();
         let _app = v1_group(&sb.dir, &wt, Some(port), "listener", "app", true);
         let sh = v1_group(&sb.dir, &wt, None, "shell", "sh", true);
-        assert!(procinfo::exe_name(sh.leader).is_some_and(|n| procinfo::is_shell_name(&n)), "{:?}", procinfo::exe_name(sh.leader));
+        // The fixture publishes its pid just before it execs into `sh`, so under a loaded test run
+        // the name can briefly still be the interpreter's. Wait for the exec, then check.
+        let is_shell = || procinfo::exe_name(sh.leader).is_some_and(|n| procinfo::is_shell_name(&n));
+        let execed = (0..100).any(|_| is_shell() || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
+        assert!(execed, "{:?}", procinfo::exe_name(sh.leader));
         assert_eq!(detect(&d).await, vec![k.clone()]);
         assert!(d.lock().state.runs[&k].procs.iter().all(|p| p.pid != sh.leader), "a shell is not a sidecar");
         // a forged record for the shell is refused at stop time too

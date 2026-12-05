@@ -42,6 +42,11 @@ pub fn start_time(pid: i32) -> Option<u64> { ident(pid).map(|i| i.start) }
 pub fn cwd(pid: i32) -> Option<PathBuf> { std::fs::read_link(format!("/proc/{pid}/cwd")).ok() }
 pub fn exe_path(pid: i32) -> Option<String> { Some(std::fs::read_link(format!("/proc/{pid}/exe")).ok()?.to_string_lossy().into_owned()) }
 pub fn exe_name(pid: i32) -> Option<String> { Some(Path::new(&exe_path(pid)?).file_name()?.to_string_lossy().into_owned()) }
+/// `/proc/<pid>/cmdline`: NUL-separated arguments.
+pub fn args(pid: i32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+}
 pub fn footprint(pid: i32) -> Option<u64> {
     let s = stat(pid).filter(live)?;
     // Linux reports RSS, not Darwin's physical footprint. Shared pages can count more than once.

@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].warn_below, Some(1 << 30));
 
-        let store = DiskStore { name: "bun-cache".into(), path: "/x".into(), warn_below: None };
+        let store = DiskStore { name: "bun-cache".into(), path: "/x".into(), warn_below: None, prune: None };
         let proj = [item("next-dev-cache", &["custom"], false), item("next-build-cache", &[], true), item("extra", &["e"], false)];
         let (_, items, stores) = resolve(&req, Some(&d), &proj, &[store.clone()]).unwrap();
         let n: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();

@@ -35,6 +35,8 @@ mod disk;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod disk_measure;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
+mod store_prune;
+#[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod dns;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod doctor;

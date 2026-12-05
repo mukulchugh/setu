@@ -15,3 +15,5 @@ lockfiles = ["bun.lock", "bun.lockb"]
 name = "bun-cache"
 path = "~/.bun/install/cache"
 warn_below = "1GiB"
+# `setu disk prune bun-cache` removes versions no worktree's bun.lock names (preview first).
+prune = "bun-lockfiles"

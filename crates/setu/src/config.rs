@@ -119,6 +119,7 @@ pub(crate) struct RawDiskStore {
     name: String,
     path: String,
     warn_below: Option<String>,
+    prune: Option<crate::model::StorePrune>,
 }
 
 /// Port options are reserved for later; only empty tables are accepted.
@@ -245,7 +246,7 @@ pub(crate) fn convert_item(r: RawDiskItem) -> Result<RawItem> {
 
 pub(crate) fn convert_store(r: RawDiskStore) -> Result<DiskStore> {
     let warn_below = r.warn_below.as_deref().map(parse_size).transpose().with_context(|| format!("disk store {:?}", r.name))?;
-    Ok(DiskStore { name: r.name, path: paths::expand(&r.path), warn_below })
+    Ok(DiskStore { name: r.name, path: paths::expand(&r.path), warn_below, prune: r.prune })
 }
 
 pub(crate) fn convert_disk(d: RawDisk) -> Result<(Vec<RawItem>, Vec<DiskStore>)> {
