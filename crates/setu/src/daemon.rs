@@ -71,7 +71,7 @@ pub struct Daemon {
     install_slots: Arc<tokio::sync::Semaphore>,
     /// Store path -> (measured at, logical bytes). A shared store holds hundreds of thousands of
     /// files and changes slowly, so `disk.report` reuses a measurement for `STORE_TTL`.
-    store_sizes: Arc<Mutex<HashMap<std::path::PathBuf, (u64, u64)>>>,
+    store_sizes: Arc<Mutex<HashMap<std::path::PathBuf, StoreSize>>>,
     /// Test hook: make `persist_durable` fail.
     #[cfg(test)]
     fail_persist: std::sync::atomic::AtomicBool,
@@ -315,6 +315,14 @@ fn build_spec_with(cfg: &ProjectConfig, worktree: &Path, run: &str, leases: &mut
 
 /// How long `disk.report` reuses a shared store's size.
 const STORE_TTL: u64 = 600;
+
+/// A shared store's last measurement.
+#[derive(Debug, Clone, Copy)]
+struct StoreSize {
+    at: u64,
+    logical: u64,
+    private: u64,
+}
 
 /// Most dependency installs that run at the same time.
 const MAX_CONCURRENT_INSTALLS: usize = 2;
@@ -1822,16 +1830,19 @@ impl Daemon {
                     uniq.iter()
                         .map(|(projects, st)| {
                             let hit = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&st.path).copied();
-                            let logical = match hit {
-                                Some((at, bytes)) if now.saturating_sub(at) < STORE_TTL => bytes,
+                            let StoreSize { logical, private, .. } = match hit {
+                                Some(m) if now.saturating_sub(m.at) < STORE_TTL => m,
                                 _ => {
-                                    let bytes = disk_measure::measure(&st.path).logical;
-                                    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(st.path.clone(), (now, bytes));
-                                    bytes
+                                    let size = disk_measure::measure(&st.path);
+                                    let m = StoreSize { at: now, logical: size.logical, private: size.private };
+                                    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(st.path.clone(), m);
+                                    m
                                 }
                             };
                             let low = st.warn_below.is_some_and(|w| logical < w);
-                            json!({ "project": projects.join(", "), "name": st.name, "path": st.path, "logical": logical, "low": low })
+                            // `private`: what deleting the store would free now. Packages still
+                            // cloned into worktrees share its blocks, so it is far below `logical`.
+                            json!({ "project": projects.join(", "), "name": st.name, "path": st.path, "logical": logical, "private": private, "low": low })
                         })
                         .collect::<Vec<_>>()
                 });
@@ -2154,7 +2165,7 @@ impl Daemon {
         };
         let db = self.db.clone();
         let cfg = self.project_config(&project)?;
-        let declared: Vec<String> = cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let declared = cfg.disk_items.clone();
         let host = DaemonHost { d: Arc::clone(self), key: key.clone(), rt: tokio::runtime::Handle::current() };
         let archive_root = paths::archive_dir();
         let result = tokio::task::spawn_blocking(move || {
@@ -3117,6 +3128,8 @@ mod tests {
         let stores = r["stores"].as_array().unwrap();
         assert_eq!(stores.len(), 1, "one row per store, not per project: {stores:?}");
         assert_eq!((stores[0]["project"].as_str(), stores[0]["logical"].as_u64()), (Some("a, b"), Some(100)));
+        // The private size (what deleting the store would free) is reported beside it.
+        assert!(stores[0]["private"].as_u64().is_some_and(|p| p > 0), "{stores:?}");
         // Within STORE_TTL the size comes from the cache, not a new walk.
         std::fs::write(store.join("b"), vec![0u8; 50]).unwrap();
         assert_eq!(d.disk_report(false, false).await.unwrap()["stores"][0]["logical"].as_u64(), Some(100));
@@ -3435,7 +3448,7 @@ mod tests {
         std::fs::create_dir_all(o.path.join(".next")).unwrap();
         std::fs::write(o.path.join(".next/blob"), vec![1u8; 2048]).unwrap();
         let mut cfg = f.cfg.clone();
-        cfg.disk_items = vec![DiskItem { name: "next".into(), kind: DiskKind::Cache, paths: vec![".next".into()], clean_after: Some(Duration::from_secs(1)), install: None }];
+        cfg.disk_items = vec![DiskItem { name: "next".into(), kind: DiskKind::Cache, paths: vec![".next".into()], clean_after: Some(Duration::from_secs(1)), install: None, next_to: vec![], contains: vec![] }];
         let spec = RunSpec {
             id: RunId { project: "app".into(), run: "feat-dc".into() },
             worktree: o.path.clone(),

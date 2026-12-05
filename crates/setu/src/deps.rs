@@ -74,6 +74,8 @@ mod tests {
             paths: vec!["node_modules".into(), "*/node_modules".into()],
             clean_after: None,
             install: Some(Install { run: "bun install --frozen-lockfile".into(), lockfiles: lockfiles.iter().map(|s| s.to_string()).collect() }),
+            next_to: vec![],
+            contains: vec![],
         }];
         c
     }

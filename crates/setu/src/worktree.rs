@@ -7,7 +7,7 @@
 
 use crate::db::Db;
 use crate::disk;
-use crate::model::{ProjectConfig, SetupStep, WorktreeCfg};
+use crate::model::{DiskItem, ProjectConfig, SetupStep, WorktreeCfg};
 use crate::{naming, paths, presets, procinfo};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -787,10 +787,10 @@ fn collect_facts_opt(wt: &Path, ctx: FactCtx, fetch: bool) -> GuardInput {
 /// Ignored files that exist nowhere else: git-ignored, not under a declared `[[disk.item]]`
 /// path (any kind), not under node_modules, not symlinks. Directories that merely contain a
 /// declared path are expanded; other ignored directories are taken whole. Paths are relative.
-pub fn irreplaceable(wt: &Path, declared: &[String]) -> Result<Vec<PathBuf>> {
+pub fn irreplaceable(wt: &Path, declared: &[DiskItem]) -> Result<Vec<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
     let out = git(wt, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], GIT_SLOW).map_err(|e| anyhow!("listing ignored files: {e}"))?;
-    let declared_abs: Vec<PathBuf> = declared.iter().flat_map(|p| presets::expand_paths(wt, p)).collect();
+    let declared_abs: Vec<PathBuf> = declared.iter().flat_map(|i| presets::item_paths(wt, i)).collect();
     let mut result = Vec::new();
     for raw in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let rel = PathBuf::from(std::ffi::OsStr::from_bytes(raw));
@@ -1026,8 +1026,8 @@ pub struct RmCtx<'a> {
     /// Where the worktree is (or was).
     pub worktree: &'a Path,
     pub repo: &'a Path,
-    /// `[[disk.item]]` path patterns (every kind): never archived.
-    pub declared: &'a [String],
+    /// The project's disk items: their paths (as their markers allow) are regenerable and not archived.
+    pub declared: &'a [DiskItem],
     pub archive_root: &'a Path,
     pub db: &'a Db,
     pub force: bool,
@@ -1714,8 +1714,8 @@ pub(crate) mod tests {
             procs: Default::default(),
             presets: vec![],
             disk_items: vec![
-                DiskItem { name: "deps".into(), kind: DiskKind::Deps, paths: vec!["node_modules".into()], clean_after: None, install: None },
-                DiskItem { name: "next".into(), kind: DiskKind::Cache, paths: vec![".next".into(), "scratch/.next".into()], clean_after: None, install: None },
+                DiskItem { name: "deps".into(), kind: DiskKind::Deps, paths: vec!["node_modules".into()], clean_after: None, install: None, next_to: vec![], contains: vec![] },
+                DiskItem { name: "next".into(), kind: DiskKind::Cache, paths: vec![".next".into(), "scratch/.next".into()], clean_after: None, install: None, next_to: vec![], contains: vec![] },
             ],
             stores: vec![],
             worktree: WorktreeCfg { min_free: Some(0), ..Default::default() },
@@ -1776,7 +1776,7 @@ pub(crate) mod tests {
     }
 
     fn do_rm(f: &Fx, run: &str, wt: &Path, force: bool, host: &Host) -> Result<RmOutcome> {
-        let declared: Vec<String> = f.cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let declared = f.cfg.disk_items.clone();
         rm(&RmCtx { project: "app", run, worktree: wt, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force, host, archive_cap: None, merge_proof: None })
     }
 
@@ -2042,6 +2042,23 @@ pub(crate) mod tests {
     // ---- archive selection
 
     #[test]
+    fn archive_selection_honours_item_markers() {
+        let f = fx("selmark");
+        let o = new_wt(&f, "feat/m");
+        let w = &o.path;
+        // scratch/ is ignored. web/dist sits beside a package.json; tools/dist does not.
+        for p in ["scratch/web/package.json", "scratch/web/dist/main.js", "scratch/tools/dist/notes.txt"] {
+            fs::create_dir_all(w.join(p).parent().unwrap()).unwrap();
+            fs::write(w.join(p), "x").unwrap();
+        }
+        let dist = DiskItem { name: "js-dist".into(), kind: crate::model::DiskKind::Output, paths: vec!["scratch/*/dist".into()], clean_after: None, install: None, next_to: vec!["package.json".into()], contains: vec![] };
+        let got: Vec<String> = irreplaceable(w, &[dist]).unwrap().iter().map(|p| p.to_string_lossy().trim_end_matches('/').to_string()).collect();
+        assert!(!got.iter().any(|p| p.starts_with("scratch/web/dist")), "build output beside its marker is regenerable: {got:?}");
+        assert!(got.iter().any(|p| p.starts_with("scratch/tools/dist") || p == "scratch/tools"), "an unmarked dist is archived: {got:?}");
+        assert!(got.iter().any(|p| p == "scratch/web/package.json"), "{got:?}");
+    }
+
+    #[test]
     fn archive_selection_excludes_declared_and_deps_includes_the_rest() {
         let f = fx("select");
         let o = new_wt(&f, "feat/s");
@@ -2060,7 +2077,7 @@ pub(crate) mod tests {
         }
         // nested/ is only partially ignored, so git lists node_modules itself, which we skip
         std::os::unix::fs::symlink(f.pdir.join("main/README.md"), w.join("link.db")).unwrap();
-        let declared: Vec<String> = f.cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let declared = f.cfg.disk_items.clone();
         let got: Vec<String> = irreplaceable(w, &declared).unwrap().iter().map(|p| p.to_string_lossy().into_owned()).collect();
         assert!(got.contains(&".env.local".to_string()), "{got:?}");
         assert!(got.contains(&"local.db".to_string()), "{got:?}");
@@ -2538,7 +2555,7 @@ pub(crate) mod tests {
     }
 
     fn do_rm_cap(f: &Fx, run: &str, wt: &Path, force: bool, host: &Host, cap: Option<u64>) -> Result<RmOutcome> {
-        let declared: Vec<String> = f.cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let declared = f.cfg.disk_items.clone();
         rm(&RmCtx { project: "app", run, worktree: wt, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force, host, archive_cap: cap, merge_proof: None })
     }
 
@@ -2590,7 +2607,8 @@ pub(crate) mod tests {
         fs::write(nested.join("README"), "local only").unwrap();
         g(&nested, &["add", "."]);
         g(&nested, &["commit", "-q", "-m", "local-only commit"]);
-        let rels = irreplaceable(&o.path, &["node_modules".to_string()]).unwrap();
+        let nm = DiskItem { name: "deps".into(), kind: crate::model::DiskKind::Deps, paths: vec!["node_modules".into()], clean_after: None, install: None, next_to: vec![], contains: vec![] };
+        let rels = irreplaceable(&o.path, &[nm]).unwrap();
         assert!(rels.iter().any(|r| r.starts_with("scratch")), "{rels:?}");
         let out = do_rm(&f, "feat-ns", &o.path, false, &Host::default()).unwrap();
         let r = restore(&f.cfg, "feat-ns", &f.ops, &f.archives).unwrap();

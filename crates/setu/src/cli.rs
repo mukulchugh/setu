@@ -841,7 +841,8 @@ async fn disk(args: &[String]) -> Result<()> {
     }
     for s in out["stores"].as_array().cloned().unwrap_or_default() {
         let warn = if s["low"].as_bool() == Some(true) { "  LOW: the next install will re-download everything" } else { "" };
-        println!("store {:<12} {:>10}  {}{warn}", s["name"].as_str().unwrap_or(""), human_bytes(s["logical"].as_u64().unwrap_or(0)), s["path"].as_str().unwrap_or(""));
+        let own = s["private"].as_u64().map(|p| format!(" ({} not shared with worktrees)", human_bytes(p))).unwrap_or_default();
+        println!("store {:<12} {:>10}{own}  {}{warn}", s["name"].as_str().unwrap_or(""), human_bytes(s["logical"].as_u64().unwrap_or(0)), s["path"].as_str().unwrap_or(""));
     }
     println!(
         "\nmeasured items: {} of their own data; cleanable now: {}; volume free: {}",

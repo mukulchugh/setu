@@ -107,6 +107,10 @@ pub(crate) struct RawDiskItem {
     install: Option<String>,
     #[serde(default)]
     lockfiles: Vec<String>,
+    #[serde(default)]
+    next_to: Vec<String>,
+    #[serde(default)]
+    contains: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -194,12 +198,20 @@ pub fn validate_disk_path(p: &str) -> Result<()> {
     Ok(())
 }
 
+/// A marker is one file or directory name: no `/`, not `.` or `..`, not empty.
+fn validate_marker(m: &str) -> Result<()> {
+    if m.is_empty() || m.contains('/') || m == "." || m == ".." {
+        bail!("marker {m:?} must be a single file or directory name");
+    }
+    Ok(())
+}
+
 pub(crate) fn convert_item(r: RawDiskItem) -> Result<RawItem> {
     let name = r.name;
     let ctx = || format!("disk item {name:?}");
     if r.disabled {
         // A disabled item only needs its name; it removes a preset item of that name.
-        let item = DiskItem { name: name.clone(), kind: r.kind.unwrap_or(DiskKind::Cache), paths: vec![], clean_after: None, install: None };
+        let item = DiskItem { name: name.clone(), kind: r.kind.unwrap_or(DiskKind::Cache), paths: vec![], clean_after: None, install: None, next_to: vec![], contains: vec![] };
         return Ok(RawItem { item, disabled: true });
     }
     let kind = r.kind.ok_or_else(|| anyhow!("kind is required (deps, output or cache)")).with_context(ctx)?;
@@ -225,7 +237,10 @@ pub(crate) fn convert_item(r: RawDiskItem) -> Result<RawItem> {
             Some(Install { run, lockfiles: r.lockfiles })
         }
     };
-    Ok(RawItem { item: DiskItem { name: name.clone(), kind, paths: r.paths, clean_after, install }, disabled: false })
+    for m in r.next_to.iter().chain(&r.contains) {
+        validate_marker(m).with_context(ctx)?;
+    }
+    Ok(RawItem { item: DiskItem { name: name.clone(), kind, paths: r.paths, clean_after, install, next_to: r.next_to, contains: r.contains }, disabled: false })
 }
 
 pub(crate) fn convert_store(r: RawDiskStore) -> Result<DiskStore> {
@@ -992,6 +1007,12 @@ run = "bun worker {{literal}}"
         assert!(bad("[[disk.item]]\nname='x'\nkind='junk'\npaths=['a']\n"));
         assert!(bad("[[disk.store]]\nname='s'\npath='/p'\nwarn_below='x'\n"));
         assert!(bad("[disk]\nbogus=1\n"));
+        for m in ["a/b", "..", ".", ""] {
+            assert!(bad(&format!("[[disk.item]]\nname='x'\nkind='output'\npaths=['dist']\nnext_to=['{m}']\n")), "next_to {m:?}");
+            assert!(bad(&format!("[[disk.item]]\nname='x'\nkind='output'\npaths=['dist']\ncontains=['{m}']\n")), "contains {m:?}");
+        }
+        let ok = parse_project(&format!("{BASE}[[disk.item]]\nname='x'\nkind='output'\npaths=['dist']\nnext_to=['package.json','next.config.*']\ncontains=['CACHEDIR.TAG']\n"), Path::new("t"));
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]
