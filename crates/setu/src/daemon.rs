@@ -1836,18 +1836,20 @@ impl Daemon {
                         .collect::<Vec<_>>()
                 });
                 let all = all_worktrees(&db, &configs, &runs);
-                // Each worktree's own files, a few at a time (each walk is mostly getattrlist calls).
+                // Each worktree's own files: two worktrees at a time, each walked on half the
+                // measuring threads, so the report uses about one thread per core in all.
                 let rest: Vec<Option<disk_measure::Size>> = if measure_worktrees {
                     let next = std::sync::atomic::AtomicUsize::new(0);
                     let slots: Vec<std::sync::Mutex<Option<disk_measure::Size>>> = all.iter().map(|_| std::sync::Mutex::new(None)).collect();
+                    let inner = (disk_measure::default_threads() / 2).max(1);
                     std::thread::scope(|ws| {
-                        for _ in 0..4 {
+                        for _ in 0..2 {
                             ws.spawn(|| loop {
                                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let Some((cfg, wt)) = all.get(i) else { break };
                                 let quick = disk::Policy { measure: false, measure_deps: false, include_unmanaged: false };
                                 let skip: BTreeSet<PathBuf> = disk::candidates(cfg, wt, quick, now).into_iter().map(|c| c.path).collect();
-                                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_measure::measure_except(&wt.worktree, &skip));
+                                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_measure::measure_with(&wt.worktree, &skip, inner));
                             });
                         }
                     });
