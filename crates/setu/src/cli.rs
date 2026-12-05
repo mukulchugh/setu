@@ -30,6 +30,9 @@ setu: run every worktree's app and workers at its own local URL
   setu mem [--all] [--json]       memory per agent session (with what it started), worktree and app
   setu disk clean [--apply] [--include-unmanaged]
                                      delete regenerable items of stopped runs past policy
+  setu disk prune <store> [--apply]
+                                     remove a shared store's versions no worktree's lockfile uses
+                                     and nothing wrote in 7 days (preview without --apply)
   setu env ls <scope> [target]    scope: global | project <name> | profile <project>/<name> | worktree <run>
   setu env use <run> <profile>    run a worktree with a project's named profile (`none` to stop)
   setu env effective [run]        every var a run gets, and which layer it comes from
@@ -764,6 +767,37 @@ fn read_hidden(prompt: &str) -> Result<String> {
 async fn disk(args: &[String]) -> Result<()> {
     use crate::disk::{human_bytes, human_secs};
     let flag = |f: &str| args.iter().any(|a| a == f);
+    if args.first().map(String::as_str) == Some("prune") {
+        let Some(store) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            bail!("usage: setu disk prune <store> [--apply]   (stores are listed by `setu disk`)");
+        };
+        let apply = flag("--apply");
+        let out = api::call(json!({ "cmd": "disk.prune", "store": store, "apply": apply })).await?;
+        let p = &out["plan"];
+        let n = p["remove"].as_u64().unwrap_or(0);
+        println!(
+            "store {store} at {}: {} worktrees, {} bun.lock files read; {} versions in use, {} written in the last {} days (both kept)",
+            p["path"].as_str().unwrap_or(""), p["worktrees"], p["lockfiles"], p["kept_in_use"], p["kept_recent"], p["min_age_days"]
+        );
+        if n == 0 {
+            println!("nothing to prune");
+            return Ok(());
+        }
+        let sample: Vec<&str> = p["sample"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        println!("{n} unused versions, {} ({} not shared with any worktree), e.g. {}", human_bytes(p["logical"].as_u64().unwrap_or(0)), human_bytes(p["private"].as_u64().unwrap_or(0)), sample.join(", "));
+        if !apply {
+            println!("Run `setu disk prune {store} --apply` to remove them. A later install downloads any of them again if needed.");
+            return Ok(());
+        }
+        for k in out["kept"].as_array().cloned().unwrap_or_default() {
+            println!("  kept  {}  ({})", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
+        }
+        if let Some(why) = out["stopped"].as_str() {
+            println!("stopped early: {why}");
+        }
+        println!("removed {} of {n}; volume free space changed by {}", out["removed"], human_bytes(out["freed_bytes"].as_i64().unwrap_or(0).max(0) as u64));
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("clean") {
         let apply = flag("--apply");
         let out = api::call(json!({ "cmd": "disk.clean", "apply": apply, "include_unmanaged": flag("--include-unmanaged") })).await?;

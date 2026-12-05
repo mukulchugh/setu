@@ -364,9 +364,9 @@ mod tests {
         let d = tmpdir("store");
         std::fs::write(d.join("f"), vec![0u8; 100]).unwrap();
         let stores = vec![
-            DiskStore { name: "small".into(), path: d.clone(), warn_below: Some(1000) },
-            DiskStore { name: "fine".into(), path: d.clone(), warn_below: Some(10) },
-            DiskStore { name: "unwatched".into(), path: d.clone(), warn_below: None },
+            DiskStore { name: "small".into(), path: d.clone(), warn_below: Some(1000), prune: None },
+            DiskStore { name: "fine".into(), path: d.clone(), warn_below: Some(10), prune: None },
+            DiskStore { name: "unwatched".into(), path: d.clone(), warn_below: None, prune: None },
         ];
         let p = project(&[], "x.test", stores);
         let cs = run(inputs(Some("/usr/bin".into()), vec![p]), &FakeSys { resolving: vec![] });
@@ -381,7 +381,7 @@ mod tests {
     fn a_store_shared_by_projects_is_checked_once() {
         let d = tmpdir("shared-store");
         std::fs::write(d.join("f"), vec![0u8; 100]).unwrap();
-        let st = |w| vec![DiskStore { name: "bun-cache".into(), path: d.clone(), warn_below: Some(w) }];
+        let st = |w| vec![DiskStore { name: "bun-cache".into(), path: d.clone(), warn_below: Some(w), prune: None }];
         let (mut a, mut b) = (project(&[], "a.test", st(10)), project(&[], "b.test", st(1000)));
         a.project = "a".into();
         b.project = "b".into();

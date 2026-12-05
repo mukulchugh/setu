@@ -158,6 +158,10 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);
             d.disk_report(flag("deps"), flag("worktrees")).await
         }
+        "disk.prune" => {
+            let name = req.get("store").and_then(Value::as_str).ok_or_else(|| anyhow!("disk.prune needs a store name"))?.to_string();
+            d.disk_prune(actor(req).to_string(), name, req.get("apply").and_then(Value::as_bool).unwrap_or(false)).await
+        }
         "disk.clean" => {
             d.disk_clean(
                 req.get("apply").and_then(Value::as_bool).unwrap_or(false),

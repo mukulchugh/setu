@@ -120,6 +120,32 @@ pub fn exe_path(pid: i32) -> Option<String> {
     sys::exe_path(pid)
 }
 
+/// The process's arguments, `argv[0]` first. None when they cannot be read (another user's
+/// process, or one that already exited).
+pub fn args(pid: i32) -> Option<Vec<String>> {
+    sys::args(pid)
+}
+
+/// Arguments from a `KERN_PROCARGS2` reply: `argc` (native i32), the executable path, NUL
+/// padding, then `argc` NUL-terminated arguments. None if the buffer is cut short.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
+    let mut rest = buf.get(4..)?;
+    // The executable path, then the NULs that align the argument area.
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    rest = &rest[path_end..];
+    let start = rest.iter().position(|b| *b != 0)?;
+    rest = &rest[start..];
+    let mut out = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = rest.iter().position(|b| *b == 0)?;
+        out.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    Some(out)
+}
+
 /// Shells and login programs are never treated as v1 dev servers or sidecars.
 pub fn is_shell_name(n: &str) -> bool {
     matches!(n.trim_start_matches('-'), "zsh" | "bash" | "sh" | "dash" | "ash" | "ksh" | "mksh" | "fish" | "login")
@@ -317,6 +343,21 @@ mod sys {
         Some(path.rsplit('/').next().unwrap_or(&path).trim_start_matches('-').to_string())
     }
 
+    pub fn args(pid: i32) -> Option<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        // SAFETY: a null buffer asks the kernel for the size it needs.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: buf is writable for `size` bytes, which the kernel updates to the bytes written.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut c_void, &mut size, std::ptr::null_mut(), 0) } != 0 {
+            return None;
+        }
+        super::parse_procargs2(&buf[..size.min(buf.len())])
+    }
+
     pub fn cwd(pid: i32) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         // SAFETY: proc_vnodepathinfo is plain data; all-zero is valid.
@@ -447,6 +488,9 @@ mod sys {
     pub fn exe_name(_pid: i32) -> Option<String> {
         None
     }
+    pub fn args(_pid: i32) -> Option<Vec<String>> {
+        None
+    }
     pub fn all_pids() -> Vec<i32> {
         Vec::new()
     }
@@ -542,5 +586,51 @@ mod all_pids_count_tests {
         assert!(ours.len() * 10 >= ps_count * 9, "all_pids saw {} of {} processes", ours.len(), ps_count);
         assert!(ours.contains(&(std::process::id() as i32)));
         assert!(ours.contains(&1));
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    fn reply(argc: i32, path: &str, pad: usize, args: &[&str], env: &[&str]) -> Vec<u8> {
+        let mut b = argc.to_ne_bytes().to_vec();
+        b.extend_from_slice(path.as_bytes());
+        b.extend(std::iter::repeat_n(0u8, 1 + pad));
+        for a in args.iter().chain(env) {
+            b.extend_from_slice(a.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    #[test]
+    fn procargs2_reply_yields_exactly_argc_arguments() {
+        let r = reply(3, "/opt/bin/bun", 5, &["bunx", "tsc", "--noEmit"], &["HOME=/x", "PATH=/y"]);
+        assert_eq!(parse_procargs2(&r), Some(vec!["bunx".into(), "tsc".into(), "--noEmit".into()]), "environment after argv is ignored");
+        assert_eq!(parse_procargs2(&reply(1, "/b", 0, &["bun"], &[])), Some(vec!["bun".into()]));
+        // Cut short: an argument without its NUL, or no arguments at all.
+        let mut cut = reply(2, "/b", 2, &["bun", "install"], &[]);
+        cut.pop();
+        assert_eq!(parse_procargs2(&cut), None);
+        assert_eq!(parse_procargs2(&[1, 0]), None);
+        assert_eq!(parse_procargs2(&reply(-1, "/b", 0, &[], &[])), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reads_a_live_child_process_arguments() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let got = (0..50).find_map(|_| {
+            let a = args(child.id() as i32).filter(|a| a.len() == 2);
+            if a.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            a
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let got = got.expect("arguments of our own child");
+        assert!(got[0].ends_with("sleep") && got[1] == "30", "{got:?}");
     }
 }

@@ -115,13 +115,25 @@ pub struct Install {
     pub lockfiles: Vec<String>,
 }
 
-/// A shared store outside worktrees (e.g. a package manager cache). Watched, never cleaned.
+/// A shared store outside worktrees (e.g. a package manager cache). Watched, never cleaned
+/// automatically; a store that declares `prune` can be pruned on request (`setu disk prune`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiskStore {
     pub name: String,
     pub path: PathBuf,
     /// Warn when the store's logical size is below this (an emptied cache means slow, large re-downloads).
     pub warn_below: Option<u64>,
+    /// How unused entries can be found, if at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune: Option<StorePrune>,
+}
+
+/// A way to tell a store's unused entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorePrune {
+    /// Bun's install cache: a package version is in use while any worktree's `bun.lock` names it.
+    BunLockfiles,
 }
 
 #[derive(Debug, Clone, PartialEq)]
