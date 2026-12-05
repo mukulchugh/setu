@@ -11,4 +11,3 @@ pub const MIN_SECRET_LEN: usize = 3;
 pub fn looks_secret(name: &str, value: &str) -> bool {
     is_secret_name(name) && value.chars().count() >= MIN_SECRET_LEN
 }
-
