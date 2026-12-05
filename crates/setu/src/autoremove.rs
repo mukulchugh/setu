@@ -99,6 +99,8 @@ pub struct AutoState {
     pub skips: BTreeMap<String, String>,
     /// Last visited key in a bounded pass; absent at the end of a pass.
     pub cursor: Option<String>,
+    /// Local day on which reaching the daily cap was last audited, so it is logged once a day.
+    pub capped_day: Option<String>,
 }
 
 /// Candidates, last audited skips and the daily counter, from the `autoremove` table.
@@ -121,6 +123,7 @@ pub fn load_state(db: &Db) -> Result<AutoState> {
             }
         }
         st.cursor = c.query("SELECT value FROM meta WHERE key = 'autoremove_cursor'", (), |r| Ok(r.get::<String>(0)?))?.into_iter().next();
+        st.capped_day = c.query("SELECT value FROM meta WHERE key = 'autoremove_capped_day'", (), |r| Ok(r.get::<String>(0)?))?.into_iter().next();
         Ok(st)
     })
 }
@@ -131,6 +134,10 @@ pub fn save_tx(tx: &Conn, st: &AutoState) -> Result<()> {
     tx.execute("DELETE FROM meta WHERE key = 'autoremove_cursor'", ())?;
     if let Some(cursor) = &st.cursor {
         tx.execute("INSERT INTO meta (key, value) VALUES ('autoremove_cursor', ?1)", params![cursor.clone()])?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = 'autoremove_capped_day'", ())?;
+    if let Some(day) = &st.capped_day {
+        tx.execute("INSERT INTO meta (key, value) VALUES ('autoremove_capped_day', ?1)", params![day.clone()])?;
     }
     for (k, c) in &st.candidates {
         tx.execute("INSERT INTO autoremove (kind, key, since, reason) VALUES ('candidate', ?1, ?2, ?3)", params![k.clone(), c.since as i64, c.reason.clone()])?;
@@ -465,8 +472,13 @@ fn dec(run: &str, action: &'static str, reason: impl Into<String>) -> Decision {
 }
 
 /// Maximum runs visited by an automatic/manual sweep, independent of fleet size.
-pub const SWEEP_ITEMS: usize = 32;
-pub const SWEEP_BUDGET: Duration = Duration::from_secs(60);
+/// An hourly sweep has to keep pace with the fleet: at 32 runs and 60 s a 550-run fleet took
+/// over 17 hours per pass, and a candidate needs two visits (eligible, then past grace), so
+/// removal fell behind agents creating 100+ worktrees a day. The budget covers removals too
+/// (each takes about a minute on a busy disk) and stays under the hourly interval, so sweeps
+/// never queue; the cursor still resumes a pass the budget cut short.
+pub const SWEEP_ITEMS: usize = 1000;
+pub const SWEEP_BUDGET: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Serialize)]
 pub struct SweepReport {
@@ -511,8 +523,10 @@ pub fn sweep_batch(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps, max
     let mut scanned = 0;
     let mut interrupted = false;
     let mut save_failed = false;
+    // A dry run removes nothing, so it counts its own would-removes against the cap.
+    let mut would = 0u32;
     for it in todo {
-        if st.removals.count >= p.daily_cap || scanned >= max_items || save_failed { break; }
+        if st.removals.count + would >= p.daily_cap || scanned >= max_items || save_failed { break; }
         if crate::evaluation::stopped() { interrupted = true; break; }
         let verdict = evaluate(it, p, d);
         scanned += 1;
@@ -536,9 +550,10 @@ pub fn sweep_batch(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps, max
                 let waited = d.now.saturating_sub(c.since);
                 if waited < p.grace {
                     out.push(dec(&it.key, "candidate-kept", format!("{reason}; {} of grace left", human_secs(p.grace - waited))));
-                } else if st.removals.count >= p.daily_cap {
+                } else if st.removals.count + would >= p.daily_cap {
                     out.push(dec(&it.key, "skipped", format!("daily cap of {} removals reached; kept as a candidate", p.daily_cap)));
                 } else if d.dry_run {
+                    would += 1;
                     out.push(dec(&it.key, "would-remove", reason));
                 } else if save_failed {
                     out.push(dec(&it.key, "skipped", "could not save auto-remove state; removing nothing more this sweep"));
@@ -575,7 +590,17 @@ pub fn sweep_batch(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps, max
     }
     let remaining = total - scanned;
     if remaining == 0 { st.cursor = None; }
-    SweepReport { decisions: out, scanned, remaining, capped: st.removals.count >= p.daily_cap, interrupted, cursor: st.cursor.clone() }
+    let capped = st.removals.count + would >= p.daily_cap;
+    if capped && st.capped_day.as_deref() != Some(d.day.as_str()) {
+        // Once a day. Until the counter resets, sweeps evaluate nothing, so this is the only
+        // record of why candidates past their grace are still there.
+        let past_grace = st.candidates.values().filter(|c| d.now.saturating_sub(c.since) >= p.grace).count();
+        audit("autoremove-capped", "", json!({ "daily_cap": p.daily_cap, "removed_today": st.removals.count, "candidates_past_grace": past_grace, "cursor": st.cursor }));
+        if !d.dry_run {
+            st.capped_day = Some(d.day.clone());
+        }
+    }
+    SweepReport { decisions: out, scanned, remaining, capped, interrupted, cursor: st.cursor.clone() }
 }
 
 // ---------------------------------------------------------------- archive pruning

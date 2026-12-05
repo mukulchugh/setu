@@ -1095,7 +1095,15 @@ fn facts_ctx(ctx: &RmCtx, skip_procs: bool) -> FactCtx {
 /// Resumable: a record at `step` continues there. The branch is never deleted.
 pub fn rm(ctx: &RmCtx) -> Result<RmOutcome> {
     let key = format!("{}/{}", ctx.project, ctx.run);
-    let existing = load_op(ctx.db, &key)?;
+    let existing = match load_op(ctx.db, &key)? {
+        // A finished removal whose path holds a live checkout again (the same run name created or
+        // adopted anew) describes the old worktree, not this one: answering "already removed" would
+        // keep the new checkout forever (and count against auto-removal's daily cap). Treat it as a
+        // fresh removal with the full guards. The old record is left as it is: a refusal persists
+        // nothing, and the new removal's first save replaces it (`put_op_tx` upserts by run key).
+        Some(r) if r.step == Step::Done && ctx.worktree.is_dir() && git(ctx.worktree, &["rev-parse", "--show-toplevel"], GIT_QUICK).is_ok_and(|o| canon(Path::new(o.text().trim())) == canon(ctx.worktree)) => None,
+        other => other,
+    };
     let mut rec = match existing {
         Some(r) if r.step == Step::Done => {
             return Ok(RmOutcome { run: key, removed: true, archive: r.archive, archived_files: r.archived_files, branch: r.branch, already: true, freeing_in_background: false });
@@ -2098,6 +2106,32 @@ pub(crate) mod tests {
         let again = do_rm(&f, "feat-rm", &o.path, false, &host).unwrap();
         assert!(again.already);
         assert_eq!(host.calls.lock().unwrap().len(), 3, "a finished removal repeats nothing");
+    }
+
+    #[test]
+    fn rm_of_a_recreated_checkout_removes_it_instead_of_answering_already() {
+        let f = fx("rmagain");
+        let o = new_wt(&f, "feat/again");
+        let host = Host::default();
+        assert!(!do_rm(&f, "feat-again", &o.path, false, &host).unwrap().already);
+        assert!(!o.path.exists());
+        // The same branch is checked out again at the same path, under the same run name.
+        g(&f.repo, &["worktree", "add", "-q", &o.path.to_string_lossy(), "feat/again"]);
+        assert!(o.path.is_dir());
+        let first = load_op(&f.ops, "app/feat-again").unwrap().unwrap();
+        // With local work in it, the recreated checkout is refused, and the old record is untouched.
+        fs::write(o.path.join("wip.txt"), "unsaved").unwrap();
+        assert!(do_rm(&f, "feat-again", &o.path, false, &host).is_err());
+        assert!(o.path.join("wip.txt").exists());
+        let kept = load_op(&f.ops, "app/feat-again").unwrap().unwrap();
+        assert_eq!((kept.id, kept.step), (first.id.clone(), Step::Done), "a refusal persists nothing");
+        fs::remove_file(o.path.join("wip.txt")).unwrap();
+        let out = do_rm(&f, "feat-again", &o.path, false, &host).unwrap();
+        assert!(out.removed && !out.already, "{out:?}");
+        assert!(!o.path.exists(), "the recreated checkout is removed");
+        assert_eq!(load_op(&f.ops, "app/feat-again").unwrap().unwrap().step, Step::Done);
+        // With the checkout gone, a repeat is the ordinary idempotent answer again.
+        assert!(do_rm(&f, "feat-again", &o.path, false, &host).unwrap().already);
     }
 
     #[test]
