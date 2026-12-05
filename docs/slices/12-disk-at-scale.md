@@ -1,6 +1,17 @@
-# Slice 11: disk and ports at agent scale (design, for review)
+# Slice 12: disk and ports at agent scale (design, for review)
 
-Status: **proposal**. Nothing is built until it is approved. The incident is in `docs/LIMITATIONS.md` (2026-11-18).
+Status: **proposal**, written 18 Nov and updated 5 Dec. The incident is in `docs/LIMITATIONS.md` (2026-11-18). Parts of it shipped in other slices in the meantime:
+
+| Item | State on 5 Dec (v0.1.15) |
+|---|---|
+| F, low-disk guard | Partly: `setu new` refuses below `[worktree] min_free` (default 2 GiB). No early warning in `ls`, the app or MCP. |
+| D, ports freed on stop | Partly: 0.1.13 reclaims ports from long-idle stopped runs when the range is full. |
+| E, lazy optional-process ports | Not built. |
+| A and B, dependency and output clean | Not built for dependencies (`deps` items are kept). `setu up` installs a missing tree first; `setu deps ensure` does not exist. |
+| C, approved removal | Shipped: `autoremove --plan/--apply` (0.1.14) and adoption of worktrees made outside Setu (0.1.15). Proposed: a fair daily cap for hourly auto-removal (#55, 0.1.16, unreleased). |
+| G, hardlink trial | Not done. |
+
+What is left to approve is F's warning, D and E, A and B with `setu deps ensure`, and G.
 
 **Goal:** one Mac runs many agent worktrees and features in parallel under heavy load. Setu keeps disk and ports bounded on its own, warns early, and never deletes anything that cannot be rebuilt without the owner's approval.
 
@@ -27,7 +38,7 @@ Status: **proposal**. Nothing is built until it is approved. The incident is in 
 | Bun global cache | 7,949 entries | 7.2 GB | shared | `du`; Setu reports 6.06 GB logical |
 | Warm reinstall of the same worktree | 2,557 packages | | about 0.07 GB of `df` | `bun install --frozen-lockfile`: 13.7 s |
 
-**Reading:** about 0.38 GB freed against 0.10 GB of private data means about 0.28 GB per idle worktree is metadata, about 0.9 KB per file. At 216 worktrees that is about 80 GB, before any build output. Only 4 worktrees had a `.next` folder at measurement time, so build output was not the main cost tonight (it is when many dev servers have run).
+**Reading:** about 0.38 GB freed against 0.10 GB of private data means about 0.28 GB per idle worktree is metadata, about 0.9 KB per file. At 216 worktrees that is about 60 GB of metadata (about 80 GB with the private data), before any build output. A second point: the 25 Oct cleanup on the same Mac freed about 0.11 GB per removed worktree, so measure with `df` again before relying on either. Only 4 worktrees had a `.next` folder at measurement time, so build output was not the main cost tonight (it is when many dev servers have run).
 
 **Not measured, and why:** a full `du` of every worktree was capped. It is slow, and `du` double-counts clones, so logical totals overstate. `df` deltas are the ground truth, as in slice 2.
 
@@ -37,7 +48,7 @@ Status: **proposal**. Nothing is built until it is approved. The incident is in 
 |---|---|---|---|
 | **A. Dependency clean policy** (`kind = "deps"`, `clean_after = "3d"` measured from stop): delete `node_modules` of stopped Setu-run worktrees; `setu up` already reinstalls a missing tree | about 0.3 GB (the metadata) | Low. 14 s reinstall on next start. A test run in a cleaned worktree fails until `bun install` (needs `setu deps ensure` or an install-on-demand hint) | **Do** |
 | **B. Output clean** (whole `.next`, not only `.next/cache`) for runs stopped longer than a day | up to 2.6 GB per run worktree | Low; regenerable | **Do** (extend the preset item) |
-| **C. Auto-archive** merged, clean, pushed worktrees, never-run ones included, using the same git proof as `setu rm` (merged head, no unpushed commits, no stash, no dirty files, no claim, no process) | about 0.38 GB plus 5 ports each | Medium: deletes a checkout. The owner's rule: cleanup stops at a report | **Do, report-first:** the daemon lists candidates; one command approves the listed set; raise `daily_cap` for approved sets |
+| **C. Auto-archive** merged, clean, pushed worktrees, never-run ones included, using the same git proof as `setu rm` (merged head, no unpushed commits, no stash, no dirty files, no claim, no process; as shipped there is no stash check, since stashes live in the shared repo and survive removal) | about 0.38 GB plus 5 ports each | Medium: deletes a checkout. The owner's rule: cleanup stops at a report | **Do, report-first:** the daemon lists candidates; one command approves the listed set; raise `daily_cap` for approved sets |
 | **D. Free ports on stop**, re-lease on start (keep the same port when still free) | n/a | Low; URLs are by host name, so a port change is invisible | **Do** |
 | **E. Lease optional-process ports lazily** (Inngest ports only when the Inngest process starts) | 4 ports per run that never runs Inngest | Low | **Do** with D |
 | **F. Low-disk guard and budgets:** warn in `setu ls`, the app and MCP at under 10 GB free; at under 5 GB, refuse `setu new` with the cleanable list; optional per-project worktree budget | prevents the outage | Low | **Do first** |
@@ -60,7 +71,7 @@ pnpm's content-addressed store uses hard links, the same mechanism as G. It need
 - A worktree checkout is removed only with the owner's approval of the listed set; unknown means keep (slice 7).
 - Ports change only for stopped runs; a running run's port never changes.
 
-## Build order after approval
+## Build order after approval (C is done)
 
 1. F (guard) and D plus E (ports): daemon only, no deletion.
 2. A and B: preset items plus `setu deps ensure`.
