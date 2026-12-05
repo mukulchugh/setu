@@ -2267,7 +2267,10 @@ impl Daemon {
             let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |s: &autoremove::AutoState| autoremove::save_state(&me.db, s);
             let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
-            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
+            // One merged-PR list per evaluation instead of a `gh` call per branch.
+            let prs = autoremove::MergedPrs::new(&autoremove::real_gh_merged, &autoremove::real_gh);
+            let gh = |main: &std::path::Path, branch: &str| prs.lookup(main, branch);
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
             let report = autoremove::sweep_batch(&items, &policy, &mut st, &deps, autoremove::SWEEP_ITEMS);
             let mut pruned = Vec::new();
             if !dry_run {
@@ -2300,7 +2303,10 @@ impl Daemon {
             let remove = |_: &autoremove::Item| -> Result<()> { bail!("a plan never removes") };
             let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
             let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
-            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
+            // One merged-PR list per evaluation instead of a `gh` call per branch.
+            let prs = autoremove::MergedPrs::new(&autoremove::real_gh_merged, &autoremove::real_gh);
+            let gh = |main: &std::path::Path, branch: &str| prs.lookup(main, branch);
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
             let (plan, decisions) = autoremove::make_plan(&items, &policy, &deps);
             if crate::evaluation::stopped() { bail!("making the plan cancelled or budget exhausted; no partial plan saved"); }
             autoremove::save_plan(&me.db, (!plan.entries.is_empty()).then_some(&plan))?;
@@ -2355,7 +2361,10 @@ impl Daemon {
             let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
             let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
-            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+            // One merged-PR list per evaluation instead of a `gh` call per branch.
+            let prs = autoremove::MergedPrs::new(&autoremove::real_gh_merged, &autoremove::real_gh);
+            let gh = |main: &std::path::Path, branch: &str| prs.lookup(main, branch);
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
             let decisions = autoremove::apply_plan(&plan, &items, &policy, &deps);
             let removed = decisions.iter().filter(|d| d.action == "removed").count();
             Ok(json!({ "plan": plan.id, "decisions": decisions, "removed": removed, "interrupted": crate::evaluation::stopped() }))
