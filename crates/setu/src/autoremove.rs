@@ -471,12 +471,15 @@ pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<De
         audit("autoremove-cleared", &k, json!({ "reason": "no longer a registered run" }));
         out.push(dec(&k, "candidate-cleared", "no longer a registered run"));
     }
-    let mut save_failed = false;
+    // Pass 1 evaluates every item; candidates past their grace are only collected. Pass 2 spends the
+    // daily cap on them longest-waiting first. Removing in item (run name) order let names early in
+    // the alphabet take the whole cap every day while later ones waited forever.
+    let mut due: Vec<(&Item, Candidate, String)> = Vec::new();
     for it in items {
         match evaluate(it, p, d) {
             Verdict::Eligible(reason) => {
-                st.skips.remove(&it.key);
                 let Some(c) = st.candidates.get(&it.key).cloned() else {
+                    st.skips.remove(&it.key);
                     st.candidates.insert(it.key.clone(), Candidate { since: d.now, reason: reason.clone() });
                     audit("autoremove-candidate", &it.key, json!({ "reason": reason, "removes_after": d.now + p.grace }));
                     out.push(dec(&it.key, "candidate-added", format!("{reason}; removal after {}", human_secs(p.grace))));
@@ -484,29 +487,10 @@ pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<De
                 };
                 let waited = d.now.saturating_sub(c.since);
                 if waited < p.grace {
+                    st.skips.remove(&it.key);
                     out.push(dec(&it.key, "candidate-kept", format!("{reason}; {} of grace left", human_secs(p.grace - waited))));
-                } else if st.removals.count >= p.daily_cap {
-                    out.push(dec(&it.key, "skipped", format!("daily cap of {} removals reached; kept as a candidate", p.daily_cap)));
-                } else if d.dry_run {
-                    out.push(dec(&it.key, "would-remove", reason));
-                } else if save_failed {
-                    out.push(dec(&it.key, "skipped", "could not save auto-remove state; removing nothing more this sweep"));
                 } else {
-                    st.candidates.remove(&it.key);
-                    match (d.remove)(it) {
-                        Ok(()) => {
-                            st.removals.count += 1;
-                            audit("autoremove-removed", &it.key, json!({ "reason": reason, "candidate_since": c.since }));
-                            out.push(dec(&it.key, "removed", reason));
-                            if (d.save)(st).is_err() {
-                                save_failed = true;
-                            }
-                        }
-                        Err(e) => {
-                            audit("autoremove-failed", &it.key, json!({ "reason": reason, "error": format!("{e:#}") }));
-                            out.push(dec(&it.key, "remove-failed", format!("{e:#}")));
-                        }
-                    }
+                    due.push((it, c, reason));
                 }
             }
             Verdict::Skip { reason, quiet } => {
@@ -517,6 +501,43 @@ pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<De
                     st.skips.insert(it.key.clone(), reason.clone());
                     audit("autoremove-skipped", &it.key, json!({ "reason": reason }));
                     out.push(dec(&it.key, "skipped", reason));
+                }
+            }
+        }
+    }
+    due.sort_by(|a, b| a.1.since.cmp(&b.1.since).then_with(|| a.0.key.cmp(&b.0.key)));
+    let mut save_failed = false;
+    // A dry run removes nothing, so it counts what it would remove against the cap itself.
+    let mut would = 0u32;
+    for (it, c, reason) in due {
+        if st.removals.count + would >= p.daily_cap {
+            let why = format!("daily cap of {} removals reached; kept as a candidate", p.daily_cap);
+            // Audited once per candidate (like other skips), so history shows why it is still here.
+            if st.skips.get(&it.key) != Some(&why) {
+                st.skips.insert(it.key.clone(), why.clone());
+                audit("autoremove-skipped", &it.key, json!({ "reason": why, "candidate_since": c.since, "removed_today": st.removals.count }));
+            }
+            out.push(dec(&it.key, "skipped", why));
+        } else if d.dry_run {
+            would += 1;
+            out.push(dec(&it.key, "would-remove", reason));
+        } else if save_failed {
+            out.push(dec(&it.key, "skipped", "could not save auto-remove state; removing nothing more this sweep"));
+        } else {
+            st.skips.remove(&it.key);
+            st.candidates.remove(&it.key);
+            match (d.remove)(it) {
+                Ok(()) => {
+                    st.removals.count += 1;
+                    audit("autoremove-removed", &it.key, json!({ "reason": reason, "candidate_since": c.since }));
+                    out.push(dec(&it.key, "removed", reason));
+                    if (d.save)(st).is_err() {
+                        save_failed = true;
+                    }
+                }
+                Err(e) => {
+                    audit("autoremove-failed", &it.key, json!({ "reason": reason, "error": format!("{e:#}") }));
+                    out.push(dec(&it.key, "remove-failed", format!("{e:#}")));
                 }
             }
         }
@@ -1327,6 +1348,48 @@ mod tests {
         let (d, _) = run(&f, &items[1..], &p, &mut st, T0 + DAY, "2026-11-13", &no_gh, false);
         assert_eq!(d[0].action, "removed", "{d:?}");
         assert_eq!(st.removals, Removals { day: "2026-11-13".into(), count: 1 });
+    }
+
+    #[test]
+    fn the_cap_goes_to_the_longest_waiting_candidate_not_the_first_name() {
+        let f = fx("capfair");
+        let mut items = Vec::new();
+        for b in ["feat/a-new", "feat/z-old"] {
+            let o = new_wt(&f, b);
+            let sha = push_commit(&o, &format!("{}.txt", o.run));
+            merge_into_origin_main(&f, &sha);
+            items.push(item(&f, &o, Some(2 * DAY)));
+        }
+        let (a, z) = (g(&items[0].worktree, &["rev-parse", "HEAD"]), g(&items[1].worktree, &["rev-parse", "HEAD"]));
+        let other = f.root.join("mrg");
+        g(&f.root, &["clone", "-q", "origin.git", "mrg"]);
+        g(&other, &["fetch", "-q", "origin"]);
+        g(&other, &["merge", "-q", "--no-edit", &a]);
+        g(&other, &["merge", "-q", "--no-edit", &z]);
+        g(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let p = Policy { daily_cap: 1, ..policy() };
+        let mut st = AutoState::default();
+        // z-old becomes a candidate first; a-new half an hour later.
+        run(&f, &items[1..], &p, &mut st, T0, "2026-11-12", &no_gh, false);
+        run(&f, &items, &p, &mut st, T0 + 1800, "2026-11-12", &no_gh, false);
+        assert_eq!(st.candidates.len(), 2);
+        // Both are past grace; the cap allows one. A dry run predicts the same split.
+        let mut dry = st.clone();
+        let (d, _) = run(&f, &items, &p, &mut dry, T0 + 5400, "2026-11-12", &no_gh, true);
+        let acts: Vec<(&str, &str)> = d.iter().map(|x| (x.run.as_str(), x.action)).collect();
+        assert_eq!(acts, vec![("app/feat-z-old", "would-remove"), ("app/feat-a-new", "skipped")], "{d:?}");
+        let (d, audit) = run(&f, &items, &p, &mut st, T0 + 5400, "2026-11-12", &no_gh, false);
+        let acts: Vec<(&str, &str)> = d.iter().map(|x| (x.run.as_str(), x.action)).collect();
+        assert_eq!(acts, vec![("app/feat-z-old", "removed"), ("app/feat-a-new", "skipped")], "{d:?}");
+        assert!(items[0].worktree.is_dir() && !items[1].worktree.exists());
+        // The cap decision is audited, once: an unchanged reason is not logged every hour.
+        assert!(audit.contains(&("autoremove-skipped".to_string(), "app/feat-a-new".to_string())), "{audit:?}");
+        let (d, audit) = run(&f, &items[..1], &p, &mut st, T0 + 9000, "2026-11-12", &no_gh, false);
+        assert_eq!(d[0].action, "skipped");
+        assert!(!audit.iter().any(|(op, _)| op == "autoremove-skipped"), "{audit:?}");
+        // Next day it goes.
+        let (d, _) = run(&f, &items[..1], &p, &mut st, T0 + DAY, "2026-11-13", &no_gh, false);
+        assert_eq!(d[0].action, "removed", "{d:?}");
     }
 
     #[test]
