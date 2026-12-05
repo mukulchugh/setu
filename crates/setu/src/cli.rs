@@ -560,13 +560,35 @@ async fn logs(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let mut cursor = Value::Null;
+    // The daemon re-executes itself on upgrade and launchd restarts it; a follow rides that out
+    // (keeping its cursor, so nothing is lost or repeated) instead of exiting the way `tail -F`
+    // never did. Errors the daemon itself returns still end the follow.
+    let mut down_since: Option<std::time::Instant> = None;
     loop {
         // Byte cursors preserve repeated lines and drain bursts without raw-file fallback.
         // Every response re-proves current and historical redaction in the daemon.
         let request = json!({ "cmd": "logs.follow", "run": key, "proc": rest.get(1), "cursor": cursor });
-        let out = tokio::select! {
+        let reply = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            out = api::call(request) => out?,
+            out = api::call(request) => out,
+        };
+        let out = match reply {
+            Ok(out) => {
+                down_since = None;
+                out
+            }
+            Err(e) if daemon_unreachable(&e) && down_since.is_none_or(|t| t.elapsed() < FOLLOW_RECONNECT) => {
+                if down_since.is_none() {
+                    eprintln!("setu logs: the daemon is not answering ({e}); reconnecting");
+                    down_since = Some(std::time::Instant::now());
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         for event in out["events"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             eprintln!("setu logs: {event}");
@@ -580,6 +602,14 @@ async fn logs(args: &[String]) -> Result<()> {
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
         }
     }
+}
+
+/// How long `logs -f` keeps reconnecting to a daemon that stopped answering.
+const FOLLOW_RECONNECT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The daemon is down or dropped the connection, as opposed to an error it returned.
+fn daemon_unreachable(e: &anyhow::Error) -> bool {
+    e.is::<api::DaemonDown>() || e.is::<std::io::Error>() || e.to_string() == "daemon closed the connection"
 }
 
 async fn env(args: &[String]) -> Result<()> {
@@ -1200,6 +1230,16 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn log_follow_reconnects_only_when_the_daemon_is_unreachable() {
+        assert!(daemon_unreachable(&anyhow::Error::from(api::DaemonDown)));
+        assert!(daemon_unreachable(&anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe))));
+        assert!(daemon_unreachable(&anyhow!("daemon closed the connection")));
+        // An error the daemon returned (bad cursor, unknown run) ends the follow.
+        assert!(!daemon_unreachable(&anyhow!("invalid log follow cursor")));
+        assert!(!daemon_unreachable(&anyhow!("unknown run app/x")));
     }
 
     #[test]

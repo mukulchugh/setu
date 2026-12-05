@@ -1430,6 +1430,7 @@ mod tests {
         st.skips.insert("a/c".into(), "pinned".into());
         st.removals = Removals { day: "2026-11-12".into(), count: 3 };
         st.cursor = Some("a/b".into());
+        st.capped_day = Some("2026-11-12".into());
         save_state(&db, &st).unwrap();
         assert_eq!(load_state(&db).unwrap(), st);
         st.candidates.clear();
@@ -1480,14 +1481,62 @@ mod tests {
         st.candidates.insert(it.key.clone(), Candidate { since: T0 - DAY, reason: "old proof".into() });
         let before = st.clone();
         let gh = |_: &Path, _: &str| -> std::result::Result<String, String> { panic!("cap must short circuit GitHub") };
-        let audit = |_: &str, _: &str, _: Value| {};
+        let log = RefCell::new(Vec::new());
+        let audit = |op: &str, _: &str, x: Value| log.borrow_mut().push((op.to_string(), x));
         let remove = |_: &Item| -> Result<()> { panic!("cap must prevent removal") };
         let save = |_: &AutoState| Ok(());
         let d = Deps { now: T0, claim: &|_| None, day: "d".into(), gh: &gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
-        let report = sweep_batch(&[it], &policy(), &mut st, &d, 2);
+        let report = sweep_batch(std::slice::from_ref(&it), &policy(), &mut st, &d, 2);
         assert!(report.capped && report.scanned == 0 && report.remaining == 1);
         assert!(d.fetches.borrow().is_empty(), "no fetches under the cap");
-        assert_eq!(st, before);
+        // The only change is the once-a-day record of why candidates stay.
+        assert_eq!(st, AutoState { capped_day: Some("d".into()), ..before.clone() });
+        let capped: Vec<Value> = log.borrow().iter().filter(|(op, _)| op == "autoremove-capped").map(|(_, x)| x.clone()).collect();
+        assert_eq!(capped.len(), 1, "{:?}", log.borrow());
+        assert_eq!((capped[0]["removed_today"].as_u64(), capped[0]["candidates_past_grace"].as_u64()), (Some(policy().daily_cap as u64), Some(1)));
+        // Later sweeps the same day stay silent.
+        sweep_batch(std::slice::from_ref(&it), &policy(), &mut st, &d, 2);
+        assert_eq!(log.borrow().iter().filter(|(op, _)| op == "autoremove-capped").count(), 1);
+    }
+
+    #[test]
+    fn the_cap_is_shared_out_in_turn_across_days() {
+        let f = fx("cap-turns");
+        let mut items = Vec::new();
+        for b in ["feat/t1", "feat/t2", "feat/t3"] {
+            let o = new_wt(&f, b);
+            let sha = push_commit(&o, &format!("{}.txt", o.run));
+            merge_into_origin_main(&f, &sha);
+            items.push(item(&f, &o, Some(2 * DAY)));
+        }
+        let tips: Vec<String> = items.iter().map(|it| g(&it.worktree, &["rev-parse", "HEAD"])).collect();
+        let other = f.root.join("mrg");
+        g(&f.root, &["clone", "-q", "origin.git", "mrg"]);
+        g(&other, &["fetch", "-q", "origin"]);
+        for t in &tips {
+            g(&other, &["merge", "-q", "--no-edit", t]);
+        }
+        g(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let p = Policy { daily_cap: 1, ..policy() };
+        let mut st = AutoState::default();
+        // All three become candidates, then each day removes one, continuing where the last stopped.
+        run(&f, &items, &p, &mut st, T0, "day1", &no_gh, false);
+        assert_eq!(st.candidates.len(), 3);
+        let mut gone = Vec::new();
+        for (i, day) in ["day1", "day2", "day3"].iter().enumerate() {
+            // A dry run first: it predicts exactly one removal, because it counts its own.
+            let mut dry = st.clone();
+            let (d, _) = run(&f, &items, &p, &mut dry, T0 + 3600 + i as u64 * DAY, day, &no_gh, true);
+            assert_eq!(d.iter().filter(|x| x.action == "would-remove").count(), 1, "{d:?}");
+            let (d, audit) = run(&f, &items, &p, &mut st, T0 + 3600 + i as u64 * DAY, day, &no_gh, false);
+            let removed: Vec<&str> = d.iter().filter(|x| x.action == "removed").map(|x| x.run.as_str()).collect();
+            assert_eq!(removed.len(), 1, "{d:?}");
+            gone.push(removed[0].to_string());
+            assert_eq!(audit.iter().filter(|(op, _)| op == "autoremove-capped").count(), 1, "{audit:?}");
+        }
+        gone.sort();
+        assert_eq!(gone, ["app/feat-t1", "app/feat-t2", "app/feat-t3"], "every candidate got a turn");
+        assert!(items.iter().all(|it| !it.worktree.exists()));
     }
 
     #[test]

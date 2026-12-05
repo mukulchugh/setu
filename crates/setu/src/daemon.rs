@@ -1685,10 +1685,7 @@ impl Daemon {
             None => LogCursor { version: 1, run: k.clone(), proc: proc.map(str::to_owned), files: BTreeMap::new(), next: 0 },
         };
         // Re-prove all current AND historical redaction on every response, including empty polls.
-        let secrets = self.redaction_set(&k)?;
-        if secrets.iter().any(|(_, value)| value.contains('\n')) {
-            bail!("log follow cannot safely stream multiline secret values; no log output was delivered");
-        }
+        let secrets = split_multiline_secrets(self.redaction_set(&k)?);
         let dir = paths::logs_dir().join(&k);
         if let Some(p) = proc {
             let off = self.lock().state.runs.get(&k).is_some_and(|r| r.spec.procs.iter().any(|x| x.name == p && !x.autostart) && !r.procs.iter().any(|x| x.name == p));
@@ -2535,6 +2532,25 @@ fn follow_log_batch(path: &Path, previous: Option<&LogPosition>, budget: usize) 
     Ok(FollowLogBatch { position: Some(LogPosition { dev: before.dev(), ino: before.ino(), offset: next, rotation }), bytes: bytes[start..complete].to_vec(), read, more, event })
 }
 
+/// Batches end on line boundaries, so a multi-line secret (a PEM key, JSON credentials) can be
+/// split across two responses and never match whole. Each of its lines is therefore also redacted
+/// on its own: the whole value still goes first (longest first in `redact`), and every line that
+/// carries any letter or digit and is at least 4 characters long matches wherever it lands.
+fn split_multiline_secrets(secrets: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(secrets.len());
+    for (name, value) in secrets {
+        if value.contains('\n') {
+            for line in value.lines().map(str::trim) {
+                if line.len() >= 4 && line.chars().any(char::is_alphanumeric) {
+                    out.push((name.clone(), line.to_string()));
+                }
+            }
+        }
+        out.push((name, value));
+    }
+    out
+}
+
 /// Replace every occurrence of each secret value with `[redacted:NAME]`. Only empty values are
 /// skipped (callers decide which guessed values are too short to be worth redacting); longer
 /// values go first so a prefix cannot expose the rest.
@@ -3350,8 +3366,17 @@ mod tests {
         assert_eq!(complete["text"], "[redacted:API_TOKEN]\n");
         cursor["files"]["web"]["offset"] = json!(1);
         assert!(f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap_err().to_string().contains("line boundary"));
-        env::write_var(&env::Scope::Project("tp".into()), "API_TOKEN", "MULTILINE\nSECRET-CANARY", Some(true)).unwrap();
-        assert!(f.d.logs_follow(&f.k, Some("web"), None).unwrap_err().to_string().contains("multiline"));
+        // A multi-line secret is redacted line by line, even when a batch boundary splits it.
+        env::write_var(&env::Scope::Project("tp".into()), "API_TOKEN", "-----BEGIN KEY-----\nMULTILINE-PART-ONE\nPART-TWO-CANARY\n-----END KEY-----", Some(true)).unwrap();
+        let mut cursor = f.d.logs_follow(&f.k, Some("web"), None).unwrap()["cursor"].clone();
+        file.write_all(b"before\n-----BEGIN KEY-----\nMULTILINE-PART-ONE\n").unwrap(); file.flush().unwrap();
+        let head = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+        cursor = head["cursor"].clone();
+        file.write_all(b"PART-TWO-CANARY\n-----END KEY-----\n{\nafter\n").unwrap(); file.flush().unwrap();
+        let tail = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+        let text = format!("{}{}", head["text"].as_str().unwrap(), tail["text"].as_str().unwrap());
+        assert!(!text.contains("MULTILINE-PART-ONE") && !text.contains("PART-TWO-CANARY") && !text.contains("BEGIN KEY"), "{text}");
+        assert!(text.starts_with("before\n") && text.ends_with("{\nafter\n"), "unrelated lines pass through: {text}");
     }
 
     #[test]

@@ -271,9 +271,17 @@ pub fn main(args: &[String]) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let started = Instant::now();
     let mut said = String::new();
+    // The first read must succeed; later polls keep the last good settings when the file is
+    // unreadable for a moment (an editor mid-save), so a waiting job is not failed by it.
+    let mut good = GlobalConfig::load()?.heavy;
     loop {
         // Existing waiters honor changes to slots, thresholds and wait_max on every poll.
-        let cfg = GlobalConfig::load()?.heavy;
+        if let Ok(c) = GlobalConfig::load() {
+            if crate::config::parse_duration(&c.heavy.wait_max).is_ok() {
+                good = c.heavy;
+            }
+        }
+        let cfg = good.clone();
         let wait_max = crate::config::parse_duration(&cfg.wait_max).context("[heavy] wait_max")?;
         match try_admit(&dir, &cfg, &mem_state())? {
             Ok(mut slot) => {
@@ -603,7 +611,11 @@ mod tests {
         assert_eq!(hs.len(), 1);
         assert_eq!((hs[0].slot, hs[0].pid, hs[0].cwd.as_str(), hs[0].cmd.as_str()), (1, Some(std::process::id() as i32), "/w/x", "bun test"));
         drop(s);
-        assert!(holders(&dir, 2).unwrap().is_empty());
+        // flock belongs to the open file description: a test in another thread that forks
+        // between our open and its own exec briefly holds it too (O_CLOEXEC acts at exec), so
+        // allow the release a moment under a loaded parallel run.
+        let released = (0..100).any(|_| holders(&dir, 2).unwrap().is_empty() || { std::thread::sleep(Duration::from_millis(20)); false });
+        assert!(released, "the slot was not released");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -119,8 +119,8 @@ no secret values. CLI logs now use that same redacted API and fail if redaction 
 is unreadable; they no longer tail raw files. Follow starts with up to 100 complete lines,
 then uses validated byte cursors: repeated lines and append bursts are drained without
 content deduplication. Each response rechecks current and historical secrets, including
-empty polls. Partial lines are withheld until newline; multiline secret values refuse
-streaming. Replies read at most 256 KiB across at most 64 proc logs; a line exceeding that
+empty polls. Partial lines are withheld until newline; a multiline secret value is
+redacted whole and line by line, so a batch boundary inside it leaks nothing. Replies read at most 256 KiB across at most 64 proc logs; a line exceeding that
 bound refuses output. Rotation, removal and observed truncation report explicit gaps or
 resets; overwritten bytes cannot be recovered and a reset may replay the current file.
 This is append-follow qualification, not lossless rotation/rewrite capture. Raw private
