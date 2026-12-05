@@ -1,4 +1,4 @@
-//! Process inspection (macOS via libproc). Non-macOS builds get inert stubs.
+//! Process inspection: libproc on macOS, procfs on Linux. Unknown proof never authorizes cleanup.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
@@ -7,6 +7,8 @@ pub fn alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    if sys::is_zombie(pid) { return false; }
     // SAFETY: signal 0 only checks existence/permission; no signal is delivered.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -120,7 +122,7 @@ pub fn exe_path(pid: i32) -> Option<String> {
 
 /// Shells and login programs are never treated as v1 dev servers or sidecars.
 pub fn is_shell_name(n: &str) -> bool {
-    matches!(n.trim_start_matches('-'), "zsh" | "bash" | "sh" | "fish" | "login")
+    matches!(n.trim_start_matches('-'), "zsh" | "bash" | "sh" | "dash" | "ash" | "ksh" | "mksh" | "fish" | "login")
 }
 
 /// What a v1 run left running: the listener, the process group it leads (when provable) and
@@ -232,6 +234,16 @@ pub fn pids_with_cwd_under(dir: &std::path::Path) -> Vec<i32> {
         .into_iter()
         .filter(|p| cwd(*p).is_some_and(|c| c.starts_with(&dir)))
         .collect()
+}
+
+/// Destructive callers must distinguish an empty scan from unavailable evidence.
+pub fn checked_pids_with_cwd_under(dir: &std::path::Path) -> Result<Vec<i32>, String> {
+    #[cfg(target_os = "linux")]
+    { sys::checked_cwds(std::path::Path::new("/proc"), dir) }
+    #[cfg(target_os = "macos")]
+    { Ok(pids_with_cwd_under(dir)) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { let _ = dir; Err("process inspection is unavailable on this platform".into()) }
 }
 
 #[cfg(target_os = "macos")]
@@ -409,7 +421,11 @@ mod sys {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "procinfo_linux.rs"]
+mod sys;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod sys {
     pub const PROC_PGRP_ONLY: u32 = 2;
     pub const PROC_PPID_ONLY: u32 = 6;

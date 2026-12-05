@@ -159,6 +159,7 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::process::Command;
 
     struct Tmp(PathBuf);

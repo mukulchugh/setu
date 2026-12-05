@@ -92,7 +92,10 @@ fn liveness(wt: &WorktreeInfo) -> Option<String> {
     if matches!(wt.status, Some(RunStatus::Running | RunStatus::Starting | RunStatus::Stopping | RunStatus::Preparing)) {
         return Some("the run is up".into());
     }
-    let pids = procinfo::pids_with_cwd_under(&wt.worktree);
+    let pids = match procinfo::checked_pids_with_cwd_under(&wt.worktree) {
+        Ok(pids) => pids,
+        Err(e) => return Some(format!("could not verify active use; keeping files: {e}")),
+    };
     if !pids.is_empty() {
         return Some(format!("{} process(es) are working in this worktree (pid {})", pids.len(), pids[0]));
     }

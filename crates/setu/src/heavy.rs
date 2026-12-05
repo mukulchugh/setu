@@ -14,7 +14,7 @@ use crate::globalcfg::{GlobalConfig, HeavyCfg};
 use crate::procinfo;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
@@ -28,7 +28,7 @@ const POLL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------- memory state
 
-/// macOS memory state, from the same sysctls `memory_pressure` and `sysctl vm.swapusage` read.
+/// Darwin pressure/sysctls, or Linux available headroom under visible cgroup v2 limits.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MemState {
     /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
@@ -83,18 +83,27 @@ fn read_mem_state() -> MemState {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "heavy_linux.rs"]
+mod linux;
+
+#[cfg(target_os = "linux")]
+fn read_mem_state() -> MemState { linux::read() }
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn read_mem_state() -> MemState {
     MemState::default()
 }
 
 /// Why a job that would share the machine with another heavy job must wait; `None` = it may start.
-/// Unknown readings (another OS, a sysctl that went away) never block.
+/// A concurrent job requires known normal pressure and a valid free-memory reading.
 pub fn hold_reason(m: &MemState, min_free_percent: u32) -> Option<String> {
-    if let Some(l) = m.level.filter(|l| *l > 1) {
+    if m.level != Some(1) {
+        let Some(l @ (2 | 4)) = m.level else { return Some("memory pressure is unknown".into()) };
         return Some(format!("memory pressure is {}", level_name(l)));
     }
-    if let Some(f) = m.free_percent.filter(|f| *f < min_free_percent) {
+    let Some(f) = m.free_percent.filter(|f| *f <= 100) else { return Some("free memory is unknown".into()) };
+    if f < min_free_percent {
         return Some(format!("only {f}% of memory is free (need {min_free_percent}%)"));
     }
     None
@@ -111,6 +120,7 @@ pub fn mem_line(m: &MemState) -> String {
     if let Some(r) = m.ram {
         parts.push(format!("{} RAM", human_bytes(r)));
     }
+    if cfg!(target_os = "linux") { parts.push("Linux headroom: host + visible cgroup v2 limits".into()); }
     parts.join(", ")
 }
 
@@ -134,12 +144,16 @@ fn slot_path(dir: &Path, i: usize) -> PathBuf {
 pub fn try_slot(dir: &Path, i: usize) -> Result<Option<Slot>> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let p = slot_path(dir, i);
+    lock_file(&p, false).map(|file| file.map(|file| Slot { index: i, file }))
+}
+
+fn lock_file(p: &Path, wait: bool) -> Result<Option<File>> {
     // std opens with O_CLOEXEC, so the job's children never inherit the lock.
-    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p).with_context(|| format!("opening {}", p.display()))?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p).with_context(|| format!("opening {}", p.display()))?;
     // SAFETY: a valid fd for the life of `file`; flock locks the open file description.
-    let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB }) };
     if r == 0 {
-        return Ok(Some(Slot { index: i, file }));
+        return Ok(Some(file));
     }
     let e = std::io::Error::last_os_error();
     if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -177,10 +191,24 @@ fn parse_holder(slot: usize, s: &str) -> Holder {
     Holder { slot, pid, since, cwd: it.next().unwrap_or("").to_string(), cmd: it.next().unwrap_or("").to_string() }
 }
 
-/// Slots in use, by probing each lock (a free slot is locked and released at once).
+/// Include slots created under an older, larger limit. Never unlink lock files: an existing
+/// holder must keep locking the same inode even after resizing.
+fn slot_indices(dir: &Path, slots: usize) -> Result<BTreeSet<usize>> {
+    std::fs::create_dir_all(dir)?;
+    let mut indices: BTreeSet<usize> = (0..slots).collect();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(i) = name.to_str().and_then(|s| s.strip_prefix("slot-")).and_then(|s| s.strip_suffix(".lock")).and_then(|s| s.parse::<usize>().ok()) {
+            indices.insert(i);
+        }
+    }
+    Ok(indices)
+}
+
+/// Slots in use, including holders above the current configured range.
 pub fn holders(dir: &Path, slots: usize) -> Result<Vec<Holder>> {
     let mut out = Vec::new();
-    for i in 0..slots {
+    for i in slot_indices(dir, slots)? {
         if try_slot(dir, i)?.is_some() {
             continue;
         }
@@ -198,14 +226,20 @@ pub fn holders(dir: &Path, slots: usize) -> Result<Vec<Holder>> {
 /// work. Returns the slot, or why it waits.
 pub fn try_admit(dir: &Path, cfg: &HeavyCfg, mem: &MemState) -> Result<std::result::Result<Slot, String>> {
     let slots = cfg.slots.max(1);
+    std::fs::create_dir_all(dir)?;
+    // Serialize count + admission across CLI processes, including simultaneous resizes.
+    let _gate = lock_file(&dir.join("admission.lock"), true)?;
     let mut got = None;
     let mut busy = 0;
-    for i in 0..slots {
+    for i in slot_indices(dir, slots)? {
         match try_slot(dir, i)? {
-            Some(s) if got.is_none() => got = Some(s),
+            Some(s) if i < slots && got.is_none() => got = Some(s),
             Some(_) => {} // free too; released at once
             None => busy += 1,
         }
+    }
+    if busy >= slots {
+        return Ok(Err(format!("all heavy slots are busy ({slots})")));
     }
     let Some(slot) = got else {
         return Ok(Err(format!("all heavy slots are busy ({slots})")));
@@ -233,13 +267,22 @@ pub fn main(args: &[String]) -> Result<()> {
     if std::env::var_os(NESTED_ENV).is_some() {
         return exec(&cmd, None);
     }
-    let cfg = GlobalConfig::load()?.heavy;
-    let wait_max = crate::config::parse_duration(&cfg.wait_max).context("[heavy] wait_max")?;
     let dir = slots_dir();
     let cwd = std::env::current_dir().unwrap_or_default();
     let started = Instant::now();
     let mut said = String::new();
+    // The first read must succeed; later polls keep the last good settings when the file is
+    // unreadable for a moment (an editor mid-save), so a waiting job is not failed by it.
+    let mut good = GlobalConfig::load()?.heavy;
     loop {
+        // Existing waiters honor changes to slots, thresholds and wait_max on every poll.
+        if let Ok(c) = GlobalConfig::load() {
+            if crate::config::parse_duration(&c.heavy.wait_max).is_ok() {
+                good = c.heavy;
+            }
+        }
+        let cfg = good.clone();
+        let wait_max = crate::config::parse_duration(&cfg.wait_max).context("[heavy] wait_max")?;
         match try_admit(&dir, &cfg, &mem_state())? {
             Ok(mut slot) => {
                 let _ = slot.describe(&cmd, &cwd);
@@ -325,6 +368,7 @@ fn mem_json(m: &MemState) -> Value {
         "swap_used": m.swap_used,
         "swap_total": m.swap_total,
         "ram": m.ram,
+        "basis": if cfg!(target_os = "linux") { "host MemAvailable constrained by visible cgroup v2 memory limits; capacity-derived level, optional PSI" } else { "Darwin memory pressure and available memory" },
     })
 }
 
@@ -496,7 +540,7 @@ pub fn mem_main(args: &[String]) -> Result<()> {
         return Ok(());
     }
     println!("memory: {}", mem_line(&mem));
-    println!("footprint of readable processes: {}", human_bytes(rep.total));
+    println!("{} of readable processes: {}", if cfg!(target_os = "linux") { "RSS (shared pages may count more than once)" } else { "footprint" }, human_bytes(rep.total));
     let n = if all { usize::MAX } else { 12 };
     let section = |title: &str, v: &[Group]| {
         let sum: u64 = v.iter().map(|g| g.footprint).sum();
@@ -533,8 +577,9 @@ mod tests {
         assert_eq!(hold_reason(&CALM, 30), None);
         assert_eq!(hold_reason(&MemState { level: Some(2), ..CALM }, 30).as_deref(), Some("memory pressure is warning"));
         assert_eq!(hold_reason(&MemState { free_percent: Some(20), ..CALM }, 30).as_deref(), Some("only 20% of memory is free (need 30%)"));
-        // Unknown readings never block.
-        assert_eq!(hold_reason(&MemState::default(), 30), None);
+        // Unknown readings keep a second job waiting.
+        assert_eq!(hold_reason(&MemState::default(), 30).as_deref(), Some("memory pressure is unknown"));
+        assert_eq!(hold_reason(&MemState { free_percent: None, ..CALM }, 30).as_deref(), Some("free memory is unknown"));
     }
 
     #[test]
@@ -566,8 +611,51 @@ mod tests {
         assert_eq!(hs.len(), 1);
         assert_eq!((hs[0].slot, hs[0].pid, hs[0].cwd.as_str(), hs[0].cmd.as_str()), (1, Some(std::process::id() as i32), "/w/x", "bun test"));
         drop(s);
-        assert!(holders(&dir, 2).unwrap().is_empty());
+        // flock belongs to the open file description: a test in another thread that forks
+        // between our open and its own exec briefly holds it too (O_CLOEXEC acts at exec), so
+        // allow the release a moment under a loaded parallel run.
+        let released = (0..100).any(|_| holders(&dir, 2).unwrap().is_empty() || { std::thread::sleep(Duration::from_millis(20)); false });
+        assert!(released, "the slot was not released");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrinking_counts_old_high_slots_and_unknown_memory_blocks_concurrency() {
+        let dir = tmp("resize");
+        let high = try_slot(&dir, 7).unwrap().unwrap();
+        let mut cfg = HeavyCfg { slots: 1, min_free_percent: 30, wait_max: "1h".into() };
+        assert_eq!(holders(&dir, 1).unwrap()[0].slot, 7);
+        assert!(try_admit(&dir, &cfg, &CALM).unwrap().is_err());
+        cfg.slots = 2;
+        assert!(try_admit(&dir, &cfg, &MemState::default()).unwrap().is_err());
+        let low = try_admit(&dir, &cfg, &CALM).unwrap().ok().unwrap();
+        assert_eq!(low.index, 0);
+        assert!(try_admit(&dir, &cfg, &CALM).unwrap().is_err());
+        drop((low, high));
+        assert!(holders(&dir, 1).unwrap().is_empty());
+        assert!(try_admit(&dir, &cfg, &MemState::default()).unwrap().is_ok(), "one lone job still starts");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn simultaneous_admissions_cannot_exceed_the_cap() {
+        let dir = tmp("simultaneous");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let admitted: usize = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..8 {
+                let (dir, barrier) = (dir.clone(), barrier.clone());
+                workers.push(scope.spawn(move || {
+                    let cfg = HeavyCfg { slots: 2, min_free_percent: 30, wait_max: "1h".into() };
+                    let slot = try_admit(&dir, &cfg, &CALM).unwrap().ok();
+                    barrier.wait();
+                    usize::from(slot.is_some())
+                }));
+            }
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert_eq!(admitted, 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

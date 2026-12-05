@@ -63,7 +63,7 @@ Sources to port from (proven behaviour, not to copy blindly):
    - the run is stopped.
 3. **Merged means proven merged:** `git branch --merged <base>`, or the PR merged according to `gh` (that catches squash merges). If `gh` fails, the branch counts as not merged.
 4. **Nothing irreplaceable is lost.** Ignored files that are neither declared regenerable (`[[disk.item]]`) nor dependencies are archived to `~/.local/share/setu/archive/<project>/<run>/<ts>.tar` and kept 30 days. `restore` brings them back.
-5. **Two phases:** a worktree first becomes a candidate, visible in `ls` and the app, and is removed after a grace period (default 24 h) unless pinned. There is a daily cap (default 5), and every step is audited.
+5. **Two phases:** a worktree first becomes a candidate, visible in `ls` and the app, and is removed after a grace period (default 24 h) unless pinned. There is a daily cap (default 5), and every step is audited. Sweeps walk the runs from a saved cursor, so when the cap stops one, the next day continues where it stopped instead of starting again from the first run name; reaching the cap is audited once a day (`autoremove-capped`).
 
 **Config (`~/.config/setu/config.toml` `[auto_remove]`):**
 

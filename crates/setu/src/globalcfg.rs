@@ -3,7 +3,10 @@
 use crate::paths;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -125,6 +128,7 @@ impl GlobalConfig {
 }
 
 /// Write `contents` to `path` via a temp file and rename, mode 0600, creating parent dirs.
+#[cfg(unix)]
 pub fn write_atomic_private(path: &Path, contents: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -143,6 +147,11 @@ pub fn write_atomic_private(path: &Path, contents: &str) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res.with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(windows)]
+pub fn write_atomic_private(_path: &Path, _contents: &str) -> Result<()> {
+    bail!("Windows private-file ACL publication is unavailable; no file or directory was written")
 }
 
 pub fn now_secs() -> u64 {
@@ -224,6 +233,7 @@ mod tests {
         assert!(GlobalConfig::load_from(&d.join("config.toml")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn partial_file_fills_defaults_and_roundtrips_0600() {
         use std::os::unix::fs::PermissionsExt;
@@ -240,6 +250,15 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn private_writes_fail_before_creating_a_parent_directory() {
+        let dir = std::env::temp_dir().join(format!("setu-unqualified-acl-{}", std::process::id()));
+        assert!(!dir.exists());
+        assert!(write_atomic_private(&dir.join("config.toml"), "never-written").is_err());
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn takes_last_line_and_validates() {
         assert_eq!(parse_path_output("Welcome!\n/usr/bin:/bin\n").unwrap(), "/usr/bin:/bin");
@@ -248,6 +267,7 @@ mod tests {
         assert!(parse_path_output("a:b").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_with_real_shell_and_timeout() {
         let p = capture_with("/bin/sh", Duration::from_secs(10)).unwrap();

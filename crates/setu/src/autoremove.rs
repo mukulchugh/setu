@@ -97,6 +97,10 @@ pub struct AutoState {
     pub removals: Removals,
     /// Last audited skip reason per run, so an unchanged skip is not logged every hour.
     pub skips: BTreeMap<String, String>,
+    /// Last visited key in a bounded pass; absent at the end of a pass.
+    pub cursor: Option<String>,
+    /// Local day on which reaching the daily cap was last audited, so it is logged once a day.
+    pub capped_day: Option<String>,
 }
 
 /// Candidates, last audited skips and the daily counter, from the `autoremove` table.
@@ -114,9 +118,12 @@ pub fn load_state(db: &Db) -> Result<AutoState> {
                 "skip" => {
                     st.skips.insert(key, reason.unwrap_or_default());
                 }
-                _ => st.removals = Removals { day: day.unwrap_or_default(), count: count.unwrap_or(0) as u32 },
+                "removals" => st.removals = Removals { day: day.unwrap_or_default(), count: count.unwrap_or(0) as u32 },
+                _ => {}
             }
         }
+        st.cursor = c.query("SELECT value FROM meta WHERE key = 'autoremove_cursor'", (), |r| Ok(r.get::<String>(0)?))?.into_iter().next();
+        st.capped_day = c.query("SELECT value FROM meta WHERE key = 'autoremove_capped_day'", (), |r| Ok(r.get::<String>(0)?))?.into_iter().next();
         Ok(st)
     })
 }
@@ -124,6 +131,14 @@ pub fn load_state(db: &Db) -> Result<AutoState> {
 /// Replace the whole persisted state in one transaction.
 pub fn save_tx(tx: &Conn, st: &AutoState) -> Result<()> {
     tx.execute("DELETE FROM autoremove", ())?;
+    tx.execute("DELETE FROM meta WHERE key = 'autoremove_cursor'", ())?;
+    if let Some(cursor) = &st.cursor {
+        tx.execute("INSERT INTO meta (key, value) VALUES ('autoremove_cursor', ?1)", params![cursor.clone()])?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = 'autoremove_capped_day'", ())?;
+    if let Some(day) = &st.capped_day {
+        tx.execute("INSERT INTO meta (key, value) VALUES ('autoremove_capped_day', ?1)", params![day.clone()])?;
+    }
     for (k, c) in &st.candidates {
         tx.execute("INSERT INTO autoremove (kind, key, since, reason) VALUES ('candidate', ?1, ?2, ?3)", params![k.clone(), c.since as i64, c.reason.clone()])?;
     }
@@ -199,6 +214,8 @@ pub fn items_from(cfgs: &[ProjectConfig], runs: &BTreeMap<String, RunRecord>, cl
 /// What the sweep needs from the outside world. Tests inject fakes.
 pub struct Deps<'a> {
     pub now: u64,
+    /// Read live claims only for runs actually visited, rather than the entire fleet.
+    pub claim: &'a dyn Fn(&str) -> Option<String>,
     /// Local day for `now` (a parameter so tests control the cap's day).
     pub day: String,
     /// `gh pr list --head <branch> --state merged --json ...` (a JSON array), run in the main worktree. Err = gh could not answer.
@@ -396,8 +413,10 @@ pub fn evaluate(it: &Item, p: &Policy, d: &Deps) -> Verdict {
     if age < p.merged_after.min(p.idle_after) {
         return skip(format!("idle {} is below the thresholds", human_secs(age)), true);
     }
+    let claim = (d.claim)(&it.key).or_else(|| it.claim.clone());
+    if let Some(holder) = &claim { return skip(format!("[claim] claimed by {holder}"), false); }
     let fetched = d.fetches.borrow_mut().entry(it.repo.clone()).or_insert_with(|| git(&it.repo, &["fetch", "--all", "--prune", "--quiet"], GIT_FETCH).map(|_| ()).map_err(|e| e.to_string())).clone();
-    let mut facts = worktree::collect_facts_offline(&it.worktree, FactCtx { is_main: false, claim: it.claim.clone(), running: it.running.clone(), force: false, skip_procs: false });
+    let mut facts = worktree::collect_facts_offline(&it.worktree, FactCtx { is_main: false, claim, running: it.running.clone(), force: false, skip_procs: false });
     facts.fetch = match fetched {
         Ok(()) => worktree::Fact::Known(()),
         Err(e) => worktree::Fact::Unknown(e),
@@ -452,8 +471,33 @@ fn dec(run: &str, action: &'static str, reason: impl Into<String>) -> Decision {
     Decision { run: run.to_string(), action, reason: reason.into() }
 }
 
-/// One evaluation of every item. Mutates `st` (the caller persists it unless dry-run).
-pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<Decision> {
+/// Maximum runs visited by an automatic/manual sweep, independent of fleet size.
+/// An hourly sweep has to keep pace with the fleet: at 32 runs and 60 s a 550-run fleet took
+/// over 17 hours per pass, and a candidate needs two visits (eligible, then past grace), so
+/// removal fell behind agents creating 100+ worktrees a day. The budget covers removals too
+/// (each takes about a minute on a busy disk) and stays under the hourly interval, so sweeps
+/// never queue; the cursor still resumes a pass the budget cut short.
+pub const SWEEP_ITEMS: usize = 1000;
+pub const SWEEP_BUDGET: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Serialize)]
+pub struct SweepReport {
+    pub decisions: Vec<Decision>,
+    pub scanned: usize,
+    pub remaining: usize,
+    pub capped: bool,
+    pub interrupted: bool,
+    pub cursor: Option<String>,
+}
+
+#[cfg(test)]
+fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<Decision> {
+    sweep_batch(items, p, st, d, SWEEP_ITEMS).decisions
+}
+
+/// Visit a bounded portion of the fleet in key order. Unvisited candidates retain their grace
+/// timestamp, but eligibility and the removal guards are always proved again before removal.
+pub fn sweep_batch(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps, max_items: usize) -> SweepReport {
     let mut out = Vec::new();
     let audit = |op: &str, run: &str, extra: Value| {
         if !d.dry_run {
@@ -471,9 +515,30 @@ pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<De
         audit("autoremove-cleared", &k, json!({ "reason": "no longer a registered run" }));
         out.push(dec(&k, "candidate-cleared", "no longer a registered run"));
     }
+    let mut ordered: Vec<&Item> = items.iter().collect();
+    ordered.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut todo: Vec<&Item> = ordered.iter().copied().filter(|it| st.cursor.as_ref().is_none_or(|c| it.key > *c)).collect();
+    if todo.is_empty() { todo = ordered; }
+    let total = todo.len();
+    let mut scanned = 0;
+    let mut interrupted = false;
     let mut save_failed = false;
-    for it in items {
-        match evaluate(it, p, d) {
+    // A dry run removes nothing, so it counts its own would-removes against the cap.
+    let mut would = 0u32;
+    for it in todo {
+        if st.removals.count + would >= p.daily_cap || scanned >= max_items || save_failed { break; }
+        if crate::evaluation::stopped() { interrupted = true; break; }
+        let verdict = evaluate(it, p, d);
+        scanned += 1;
+        st.cursor = Some(it.key.clone());
+        if crate::evaluation::stopped() {
+            // Rotate past a slow item rather than starving the rest of the fleet. Its old
+            // candidacy is preserved; a later pass must freshly evaluate it before acting.
+            interrupted = true;
+            out.push(dec(&it.key, "deferred", "evaluation cancelled or budget exhausted; kept for a later pass"));
+            break;
+        }
+        match verdict {
             Verdict::Eligible(reason) => {
                 st.skips.remove(&it.key);
                 let Some(c) = st.candidates.get(&it.key).cloned() else {
@@ -485,13 +550,15 @@ pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<De
                 let waited = d.now.saturating_sub(c.since);
                 if waited < p.grace {
                     out.push(dec(&it.key, "candidate-kept", format!("{reason}; {} of grace left", human_secs(p.grace - waited))));
-                } else if st.removals.count >= p.daily_cap {
+                } else if st.removals.count + would >= p.daily_cap {
                     out.push(dec(&it.key, "skipped", format!("daily cap of {} removals reached; kept as a candidate", p.daily_cap)));
                 } else if d.dry_run {
+                    would += 1;
                     out.push(dec(&it.key, "would-remove", reason));
                 } else if save_failed {
                     out.push(dec(&it.key, "skipped", "could not save auto-remove state; removing nothing more this sweep"));
                 } else {
+                    if crate::evaluation::stopped() { interrupted = true; break; }
                     st.candidates.remove(&it.key);
                     match (d.remove)(it) {
                         Ok(()) => {
@@ -521,7 +588,19 @@ pub fn sweep(items: &[Item], p: &Policy, st: &mut AutoState, d: &Deps) -> Vec<De
             }
         }
     }
-    out
+    let remaining = total - scanned;
+    if remaining == 0 { st.cursor = None; }
+    let capped = st.removals.count + would >= p.daily_cap;
+    if capped && st.capped_day.as_deref() != Some(d.day.as_str()) {
+        // Once a day. Until the counter resets, sweeps evaluate nothing, so this is the only
+        // record of why candidates past their grace are still there.
+        let past_grace = st.candidates.values().filter(|c| d.now.saturating_sub(c.since) >= p.grace).count();
+        audit("autoremove-capped", "", json!({ "daily_cap": p.daily_cap, "removed_today": st.removals.count, "candidates_past_grace": past_grace, "cursor": st.cursor }));
+        if !d.dry_run {
+            st.capped_day = Some(d.day.clone());
+        }
+    }
+    SweepReport { decisions: out, scanned, remaining, capped, interrupted, cursor: st.cursor.clone() }
 }
 
 // ---------------------------------------------------------------- archive pruning
@@ -647,6 +726,7 @@ pub fn make_plan(items: &[Item], p: &Policy, d: &Deps) -> (Plan, Vec<Decision>) 
     let mut entries = Vec::new();
     let mut out = Vec::new();
     for it in items {
+        if crate::evaluation::stopped() { break; }
         match evaluate(it, p, d) {
             Verdict::Eligible(reason) => match (head_of(&it.worktree), it.events.last()) {
                 (Some(head), Some(last_event)) => {
@@ -671,6 +751,7 @@ pub fn make_plan(items: &[Item], p: &Policy, d: &Deps) -> (Plan, Vec<Decision>) 
 pub fn apply_plan(plan: &Plan, items: &[Item], p: &Policy, d: &Deps) -> Vec<Decision> {
     let mut out = Vec::new();
     for e in &plan.entries {
+        if crate::evaluation::stopped() { break; }
         let Some(it) = items.iter().find(|i| i.key == e.run) else {
             out.push(dec(&e.run, "kept", "no longer a registered run"));
             continue;
@@ -686,6 +767,7 @@ pub fn apply_plan(plan: &Plan, items: &[Item], p: &Policy, d: &Deps) -> Vec<Deci
                     out.push(dec(&e.run, "kept", "its HEAD moved since the plan was made"));
                     continue;
                 }
+                if crate::evaluation::stopped() { break; }
                 match (d.remove)(it) {
                     Ok(()) => {
                         (d.audit)("autoremove-approved-removed", &e.run, json!({ "reason": reason, "plan": plan.id }));
@@ -822,7 +904,7 @@ mod tests {
             worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: Some(&proof) }).map(|_| ())
         };
         let save = |_: &AutoState| -> Result<()> { Ok(()) };
-        let d = Deps { now, day: day.into(), gh, audit: &audit, remove: &remove, save: &save, dry_run: dry, fetches: Default::default() };
+        let d = Deps { now, claim: &|_| None, day: day.into(), gh, audit: &audit, remove: &remove, save: &save, dry_run: dry, fetches: Default::default() };
         let out = sweep(items, p, st, &d);
         (out, log.into_inner())
     }
@@ -1316,13 +1398,12 @@ mod tests {
         assert_eq!(st.candidates.len(), 2);
         let (d, _) = run(&f, &items, &p, &mut st, T0 + 3600, "2026-11-12", &no_gh, false);
         let acts: Vec<&str> = d.iter().map(|x| x.action).collect();
-        assert_eq!(acts, vec!["removed", "skipped"], "{d:?}");
-        assert!(d[1].reason.contains("daily cap"));
+        assert_eq!(acts, vec!["removed"], "{d:?}");
         assert!(!items[0].worktree.exists() && items[1].worktree.is_dir());
         assert_eq!(st.candidates.len(), 1);
         // Same day, later: still capped.
         let (d, _) = run(&f, &items[1..], &p, &mut st, T0 + 7200, "2026-11-12", &no_gh, false);
-        assert_eq!(d[0].action, "skipped");
+        assert!(d.is_empty(), "capped sweeps must not evaluate the remaining fleet");
         // Next day: the counter resets and the candidate goes.
         let (d, _) = run(&f, &items[1..], &p, &mut st, T0 + DAY, "2026-11-13", &no_gh, false);
         assert_eq!(d[0].action, "removed", "{d:?}");
@@ -1348,12 +1429,143 @@ mod tests {
         st.candidates.insert("a/b".into(), Candidate { since: 5, reason: "idle 14d".into() });
         st.skips.insert("a/c".into(), "pinned".into());
         st.removals = Removals { day: "2026-11-12".into(), count: 3 };
+        st.cursor = Some("a/b".into());
+        st.capped_day = Some("2026-11-12".into());
         save_state(&db, &st).unwrap();
         assert_eq!(load_state(&db).unwrap(), st);
         st.candidates.clear();
         save_state(&db, &st).unwrap();
         assert_eq!(load_state(&db).unwrap(), st);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bounded_scan_resumes_from_persisted_cursor_with_changed_fleet() {
+        let f = fx("bounded");
+        let o = new_wt(&f, "feat/bounded");
+        let mut items: Vec<Item> = (0..5).map(|i| {
+            let mut it = item(&f, &o, Some(2 * DAY));
+            it.key = format!("app/{i}");
+            it
+        }).collect();
+        items.reverse(); // ordering comes from keys, not caller iteration order
+        let audit = |_: &str, _: &str, _: Value| {};
+        let remove = |_: &Item| -> Result<()> { panic!("claimed work must never be removed") };
+        let save = |_: &AutoState| Ok(());
+        let claim_reads = std::cell::Cell::new(0);
+        let claim = |_: &str| { claim_reads.set(claim_reads.get() + 1); Some("live-agent".into()) };
+        let d = Deps { now: T0, claim: &claim, day: "d".into(), gh: &no_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+        let mut st = AutoState::default();
+        let a = sweep_batch(&items, &policy(), &mut st, &d, 2);
+        assert_eq!((a.scanned, a.remaining, a.cursor.as_deref()), (2, 3, Some("app/1")));
+        assert_eq!(claim_reads.get(), 2, "only visited runs read live claims");
+        save_state(&f.ops, &st).unwrap();
+        let mut restored = load_state(&f.ops).unwrap();
+        items.retain(|it| it.key != "app/1"); // the cursor's run may vanish between batches
+        let b = sweep_batch(&items, &policy(), &mut restored, &d, 2);
+        assert_eq!((b.scanned, b.remaining, b.cursor.as_deref()), (2, 1, Some("app/3")));
+        let c = sweep_batch(&items, &policy(), &mut restored, &d, 2);
+        assert_eq!((c.scanned, c.remaining, c.cursor), (1, 0, None));
+        assert_eq!(c.decisions[0].run, "app/4");
+        assert_eq!(claim_reads.get(), 5);
+        assert!(d.fetches.borrow().is_empty(), "live claims stop eligibility before fetching");
+    }
+
+    #[test]
+    fn capped_scan_preserves_candidates_and_does_no_eligibility_work() {
+        let f = fx("bounded-cap");
+        let o = new_wt(&f, "feat/capped");
+        let it = item(&f, &o, Some(2 * DAY));
+        let mut st = AutoState::default();
+        st.removals = Removals { day: "d".into(), count: policy().daily_cap };
+        st.candidates.insert(it.key.clone(), Candidate { since: T0 - DAY, reason: "old proof".into() });
+        let before = st.clone();
+        let gh = |_: &Path, _: &str| -> std::result::Result<String, String> { panic!("cap must short circuit GitHub") };
+        let log = RefCell::new(Vec::new());
+        let audit = |op: &str, _: &str, x: Value| log.borrow_mut().push((op.to_string(), x));
+        let remove = |_: &Item| -> Result<()> { panic!("cap must prevent removal") };
+        let save = |_: &AutoState| Ok(());
+        let d = Deps { now: T0, claim: &|_| None, day: "d".into(), gh: &gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+        let report = sweep_batch(std::slice::from_ref(&it), &policy(), &mut st, &d, 2);
+        assert!(report.capped && report.scanned == 0 && report.remaining == 1);
+        assert!(d.fetches.borrow().is_empty(), "no fetches under the cap");
+        // The only change is the once-a-day record of why candidates stay.
+        assert_eq!(st, AutoState { capped_day: Some("d".into()), ..before.clone() });
+        let capped: Vec<Value> = log.borrow().iter().filter(|(op, _)| op == "autoremove-capped").map(|(_, x)| x.clone()).collect();
+        assert_eq!(capped.len(), 1, "{:?}", log.borrow());
+        assert_eq!((capped[0]["removed_today"].as_u64(), capped[0]["candidates_past_grace"].as_u64()), (Some(policy().daily_cap as u64), Some(1)));
+        // Later sweeps the same day stay silent.
+        sweep_batch(std::slice::from_ref(&it), &policy(), &mut st, &d, 2);
+        assert_eq!(log.borrow().iter().filter(|(op, _)| op == "autoremove-capped").count(), 1);
+    }
+
+    #[test]
+    fn the_cap_is_shared_out_in_turn_across_days() {
+        let f = fx("cap-turns");
+        let mut items = Vec::new();
+        for b in ["feat/t1", "feat/t2", "feat/t3"] {
+            let o = new_wt(&f, b);
+            let sha = push_commit(&o, &format!("{}.txt", o.run));
+            merge_into_origin_main(&f, &sha);
+            items.push(item(&f, &o, Some(2 * DAY)));
+        }
+        let tips: Vec<String> = items.iter().map(|it| g(&it.worktree, &["rev-parse", "HEAD"])).collect();
+        let other = f.root.join("mrg");
+        g(&f.root, &["clone", "-q", "origin.git", "mrg"]);
+        g(&other, &["fetch", "-q", "origin"]);
+        for t in &tips {
+            g(&other, &["merge", "-q", "--no-edit", t]);
+        }
+        g(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let p = Policy { daily_cap: 1, ..policy() };
+        let mut st = AutoState::default();
+        // All three become candidates, then each day removes one, continuing where the last stopped.
+        run(&f, &items, &p, &mut st, T0, "day1", &no_gh, false);
+        assert_eq!(st.candidates.len(), 3);
+        let mut gone = Vec::new();
+        for (i, day) in ["day1", "day2", "day3"].iter().enumerate() {
+            // A dry run first: it predicts exactly one removal, because it counts its own.
+            let mut dry = st.clone();
+            let (d, _) = run(&f, &items, &p, &mut dry, T0 + 3600 + i as u64 * DAY, day, &no_gh, true);
+            assert_eq!(d.iter().filter(|x| x.action == "would-remove").count(), 1, "{d:?}");
+            let (d, audit) = run(&f, &items, &p, &mut st, T0 + 3600 + i as u64 * DAY, day, &no_gh, false);
+            let removed: Vec<&str> = d.iter().filter(|x| x.action == "removed").map(|x| x.run.as_str()).collect();
+            assert_eq!(removed.len(), 1, "{d:?}");
+            gone.push(removed[0].to_string());
+            assert_eq!(audit.iter().filter(|(op, _)| op == "autoremove-capped").count(), 1, "{audit:?}");
+        }
+        gone.sort();
+        assert_eq!(gone, ["app/feat-t1", "app/feat-t2", "app/feat-t3"], "every candidate got a turn");
+        assert!(items.iter().all(|it| !it.worktree.exists()));
+    }
+
+    #[test]
+    fn interrupted_eligibility_preserves_grace_and_defers_slow_item() {
+        let f = fx("bounded-slow");
+        let o = new_wt(&f, "feat/slow");
+        push_commit(&o, "own.txt"); // pushed, but not merged: requires the GitHub probe
+        let it = item(&f, &o, Some(2 * DAY));
+        let mut st = AutoState::default();
+        let candidate = Candidate { since: T0 - DAY, reason: "old proof".into() };
+        st.candidates.insert(it.key.clone(), candidate.clone());
+        let gh = |_: &Path, _: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 5; echo '[]'"]);
+            worktree::exec(cmd, Duration::from_secs(10)).map(|o| o.text()).map_err(|e| e.to_string())
+        };
+        let audit = |_: &str, _: &str, _: Value| {};
+        let remove = |_: &Item| -> Result<()> { panic!("interrupted proof cannot remove") };
+        let save = |_: &AutoState| Ok(());
+        let d = Deps { now: T0, claim: &|_| None, day: "d".into(), gh: &gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+        let mut later = it.clone();
+        later.key = "zz/later".into();
+        let report = crate::evaluation::scope(crate::evaluation::Control::new(Duration::from_millis(500)), || {
+            sweep_batch(&[it.clone(), later], &policy(), &mut st, &d, 2)
+        });
+        assert!(report.interrupted && report.scanned == 1 && report.remaining == 1, "{report:?}");
+        assert_eq!(report.decisions[0].action, "deferred");
+        assert_eq!(st.candidates.get(&it.key), Some(&candidate));
+        assert_eq!(st.cursor.as_deref(), Some(it.key.as_str()));
     }
 
     #[test]
@@ -1555,7 +1767,7 @@ mod tests {
             worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: Some(&proof) }).map(|_| ())
         };
         let save = |_: &AutoState| -> Result<()> { Ok(()) };
-        let d = Deps { now, day: "d".into(), gh: &no_gh, audit: &audit, remove: &remove, save: &save, dry_run: plan.is_none(), fetches: Default::default() };
+        let d = Deps { now, claim: &|_| None, day: "d".into(), gh: &no_gh, audit: &audit, remove: &remove, save: &save, dry_run: plan.is_none(), fetches: Default::default() };
         match plan {
             None => {
                 let (pl, dec) = make_plan(items, p, &d);

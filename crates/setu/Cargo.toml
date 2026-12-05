@@ -1,6 +1,6 @@
 [package]
 name = "setu"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2021"
 publish = false
 description = "Runs every worktree's app and workers side by side, each at its own local URL"
@@ -12,19 +12,28 @@ license = "MIT"
 name = "setu"
 path = "src/main.rs"
 
+[features]
+default = ["runtime"]
+# The daemon/supervisor engine currently has POSIX implementations only.
+runtime = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:libc", "dep:socket2", "dep:tokio", "dep:turso"]
+# Same read-only entry point used on Windows; permits contract testing without a daemon.
+inspect-only = []
+
 [dependencies]
 anyhow = "1"
-bytes = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "server", "tokio", "http1"] }
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-socket2 = { version = "0.6", features = ["all"] }
-tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "time", "sync", "process", "macros", "signal", "fs"] }
 toml = "1"
-turso = { version = "=0.9.0-pre.5", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+bytes = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["http1", "server", "client"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "server", "tokio", "http1"], optional = true }
+libc = { version = "0.2", optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "time", "sync", "process", "macros", "signal", "fs"], optional = true }
+turso = { version = "=0.9.0-pre.5", default-features = false, optional = true }
 
 [package.metadata.dist]
 dist = true

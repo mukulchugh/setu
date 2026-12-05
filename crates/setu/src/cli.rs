@@ -13,6 +13,10 @@ setu: run every worktree's app and workers at its own local URL
                                      one-time setup: login PATH, start at login, custom domains, Setu.app
   setu doctor [--json]            check every layer and print the exact fix
   setu daemon                     run the daemon in the foreground
+  setu project inspect <checkout>  preview versioned setu.project.toml; executes nothing
+  setu project import <checkout> --trust [--overrides <local.toml>] [--replace]
+                                     import a reviewed snapshot into local project config
+  setu url [run] [--direct]       print the routed URL or direct loopback web port
   setu up [path]                  start the run for a worktree (default: current dir)
   setu down [run]                 stop a run (default: the current worktree's)
   setu ls [--json]                list runs with URL, status and RAM
@@ -55,7 +59,7 @@ setu: run every worktree's app and workers at its own local URL
                                      mark a worktree as being edited by you (default pid: the parent shell)
   setu release <run> [--as name]  drop a claim (without --as: whatever claim is there)
   setu claims                     who holds which worktree
-  setu autoremove [--dry-run]     evaluate auto-removal now (needs [auto_remove] enabled) and print every decision
+  setu autoremove [--dry-run]     evaluate a bounded auto-removal batch (needs [auto_remove] enabled)
   setu autoremove --plan          list every worktree that is safe to remove now and save it as a plan (removes nothing)
   setu autoremove --apply <id>    remove exactly that plan's worktrees, re-checking each first (works with auto-removal off)
   setu autoremove --show          print the stored plan
@@ -169,11 +173,15 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
             code => std::process::exit(code),
         },
         Some("mcp") => crate::mcp::run().await,
+        Some("app") if !cfg!(target_os = "macos") => bail!("Setu Desktop is currently macOS-only; use `setu ls`, `setu up`, `setu down`, `setu logs` and `setu url --direct` for the supported cloud CLI workflow"),
         Some("app") => crate::app::main(&args[1..]),
         Some("recipes") => crate::recipes::main(&args[1..]),
+        Some("project") => crate::project::main(&args[1..]),
+        Some("url") => crate::cloud::url(&args[1..]).await,
         Some("heavy") => crate::heavy::main(&args[1..]),
         Some("mem") => crate::heavy::mem_main(&args[1..]),
         Some("x") => bail!("`setu x` helpers are gone: a proc's run command now comes from a recipe; see `setu recipes ls`, and `setu doctor` for what to put in your config"),
+        Some("migrate") if !cfg!(target_os = "macos") => bail!("legacy launchd migration is macOS-only; on this platform inspect and import versioned repos with `setu project`; no migration was performed"),
         Some("migrate") => crate::migrate::main(&args[1..]),
         Some("up") => {
             let path = match args.get(1) {
@@ -362,12 +370,20 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
                 println!("dry run: nothing was removed or recorded");
             }
             if list.is_empty() {
-                println!("no decisions: nothing is a candidate, nothing changed");
+                println!("no new decisions in this batch");
             }
             for d in &list {
                 println!("{:<44} {:<16} {}", d["run"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"), d["reason"].as_str().unwrap_or(""));
             }
             println!("removed today: {} of {}; archives pruned: {}", out["removed_today"], out["daily_cap"], out["pruned_archives"]);
+            if let Some(scan) = out.get("scan") {
+                println!("scan: {} visited; {} left in this pass", scan["scanned"], scan["remaining"]);
+                if scan["capped"].as_bool() == Some(true) {
+                    println!("daily cap reached; eligibility checks resume on the next local day");
+                } else if scan["interrupted"].as_bool() == Some(true) {
+                    println!("evaluation budget exhausted; unfinished work was kept for a later pass");
+                }
+            }
             Ok(())
         }
         Some("adopt") => {
@@ -536,40 +552,64 @@ async fn ls_cmd(args: &[String]) -> Result<()> {
 async fn logs(args: &[String]) -> Result<()> {
     let follow = args.iter().any(|a| a == "-f");
     let rest: Vec<&String> = args.iter().filter(|a| *a != "-f").collect();
+    if rest.len() > 2 { bail!("usage: setu logs [run] [proc] [-f]"); }
     let key = api::call(with_cmd("resolve", target(rest.first().copied())?)).await?;
-    let key = key.as_str().ok_or_else(|| anyhow!("no run"))?.to_string();
-    let dir = paths::logs_dir().join(&key);
-    // An on-demand proc that never ran has no log file: the daemon says it is off.
-    if let Some(proc) = rest.get(1) {
-        if !dir.join(format!("{proc}.log")).exists() {
-            if let Ok(out) = api::call(json!({ "cmd": "logs", "run": key, "proc": proc, "lines": 1 })).await {
-                if out["off"] == true {
-                    println!("{}", out["text"].as_str().unwrap_or(""));
-                    return Ok(());
-                }
+    if !follow {
+        let out = api::call(json!({ "cmd": "logs", "run": key, "proc": rest.get(1), "lines": 100 })).await?;
+        println!("{}", out["text"].as_str().unwrap_or(""));
+        return Ok(());
+    }
+    let mut cursor = Value::Null;
+    // The daemon re-executes itself on upgrade and launchd restarts it; a follow rides that out
+    // (keeping its cursor, so nothing is lost or repeated) instead of exiting the way `tail -F`
+    // never did. Errors the daemon itself returns still end the follow.
+    let mut down_since: Option<std::time::Instant> = None;
+    loop {
+        // Byte cursors preserve repeated lines and drain bursts without raw-file fallback.
+        // Every response re-proves current and historical redaction in the daemon.
+        let request = json!({ "cmd": "logs.follow", "run": key, "proc": rest.get(1), "cursor": cursor });
+        let reply = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            out = api::call(request) => out,
+        };
+        let out = match reply {
+            Ok(out) => {
+                down_since = None;
+                out
             }
+            Err(e) if daemon_unreachable(&e) && down_since.is_none_or(|t| t.elapsed() < FOLLOW_RECONNECT) => {
+                if down_since.is_none() {
+                    eprintln!("setu logs: the daemon is not answering ({e}); reconnecting");
+                    down_since = Some(std::time::Instant::now());
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for event in out["events"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            eprintln!("setu logs: {event}");
+        }
+        print!("{}", out["text"].as_str().unwrap_or(""));
+        if out["off"] == true { return Ok(()); }
+        cursor = out["cursor"].clone();
+        if out["more"] == true { continue; }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
         }
     }
-    let files: Vec<String> = match rest.get(1) {
-        Some(proc) => vec![dir.join(format!("{proc}.log")).display().to_string()],
-        None => std::fs::read_dir(&dir)
-            .map_err(|_| anyhow!("no logs yet for {key}"))?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("log"))
-            .map(|p| p.display().to_string())
-            .collect(),
-    };
-    let mut cmd = std::process::Command::new("tail");
-    cmd.arg("-n").arg("100");
-    if follow {
-        cmd.arg("-F");
-    }
-    let status = cmd.args(&files).status()?;
-    if !status.success() && !follow {
-        bail!("tail failed");
-    }
-    Ok(())
+}
+
+/// How long `logs -f` keeps reconnecting to a daemon that stopped answering.
+const FOLLOW_RECONNECT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The daemon is down or dropped the connection, as opposed to an error it returned.
+fn daemon_unreachable(e: &anyhow::Error) -> bool {
+    e.is::<api::DaemonDown>() || e.is::<std::io::Error>() || e.to_string() == "daemon closed the connection"
 }
 
 async fn env(args: &[String]) -> Result<()> {
@@ -728,8 +768,12 @@ async fn disk(args: &[String]) -> Result<()> {
         let apply = flag("--apply");
         let out = api::call(json!({ "cmd": "disk.clean", "apply": apply, "include_unmanaged": flag("--include-unmanaged") })).await?;
         let items = out["items"].as_array().cloned().unwrap_or_default();
+        let blocked = out["blocked"].as_array().cloned().unwrap_or_default();
+        for item in &blocked {
+            println!("  kept  {}  ({})", item["path"].as_str().unwrap_or(""), item["reason"].as_str().unwrap_or("active-use evidence is unavailable"));
+        }
         if items.is_empty() {
-            println!("nothing to clean: no stopped run has items past their policy");
+            println!("{}", if blocked.is_empty() { "nothing to clean: no stopped run has items past their policy" } else { "nothing removed: the listed safety or policy checks kept these files" });
             return Ok(());
         }
         let mut est: u64 = 0;
@@ -812,6 +856,7 @@ async fn disk(args: &[String]) -> Result<()> {
 }
 
 async fn setup_cmd(args: &[String]) -> Result<()> {
+    if crate::cloud::enabled() { return crate::cloud::setup(args); }
     use crate::setup::{self, Layout, RealSys};
     let flag = |f: &str| args.iter().any(|a| a == f);
     if flag("--undo") {
@@ -922,6 +967,7 @@ async fn ensure_ready(say: &mut dyn FnMut(&str)) -> Result<()> {
     if api::daemon_up() {
         return Ok(());
     }
+    if crate::cloud::enabled() { bail!("cloud daemon is not running; run `setu setup`, then `setu daemon` under your task supervisor or in another terminal (no login service is installed)"); }
     agent_guard()?;
     if with_real_ctx(|ctx| crate::onboard::ensure_daemon(ctx, say))?? == crate::onboard::Ensure::SetUp {
         doctor_summary(say).await;
@@ -950,6 +996,11 @@ async fn doctor_summary(say: &mut dyn FnMut(&str)) {
 
 /// Bare `setu`: first run sets everything up and says what to do next; afterwards it lists runs.
 async fn bare() -> Result<()> {
+    if crate::cloud::enabled() {
+        if api::daemon_up() { return ls_cmd(&[]).await; }
+        println!("Setu cloud CLI: run `setu setup`, review/import a project, and run `setu daemon` in a foreground task. See `setu help`.");
+        return Ok(());
+    }
     if with_real_ctx(|ctx| !crate::onboard::installed(&ctx.layout))? {
         agent_guard()?;
         let mut say = |l: &str| println!("{l}");
@@ -976,6 +1027,7 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
         .await
         .ok()
         .and_then(|v| v["version"].as_str().map(String::from));
+    if crate::cloud::enabled() { return crate::cloud::doctor(daemon_ping, &gcfg); }
     let launch_agent_loaded = sys
         .run("launchctl", &["print", &format!("gui/{}/{LABEL}", sys.uid())])
         .map(|(code, _)| code == 0)
@@ -1178,6 +1230,16 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn log_follow_reconnects_only_when_the_daemon_is_unreachable() {
+        assert!(daemon_unreachable(&anyhow::Error::from(api::DaemonDown)));
+        assert!(daemon_unreachable(&anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe))));
+        assert!(daemon_unreachable(&anyhow!("daemon closed the connection")));
+        // An error the daemon returned (bad cursor, unknown run) ends the follow.
+        assert!(!daemon_unreachable(&anyhow!("invalid log follow cursor")));
+        assert!(!daemon_unreachable(&anyhow!("unknown run app/x")));
     }
 
     #[test]

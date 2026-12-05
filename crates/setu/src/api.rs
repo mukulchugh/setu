@@ -105,6 +105,12 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             let proc = s(req, "proc").map(String::from);
             blocking(d, move |d| d.logs(&run, proc.as_deref(), lines)).await
         }
+        "logs.follow" => {
+            let run = s(req, "run").ok_or_else(|| anyhow!("logs.follow needs a run"))?.to_string();
+            let proc = s(req, "proc").map(String::from);
+            let cursor = req.get("cursor").filter(|v| !v.is_null()).cloned();
+            blocking(d, move |d| d.logs_follow(&run, proc.as_deref(), cursor)).await
+        }
         "pin" | "unpin" => {
             let k = target(d, req)?;
             let on = cmd == "pin";

@@ -71,6 +71,9 @@ impl Out {
 /// Run `cmd` with piped output and a deadline. The child leads its own process group, so a
 /// timeout kills it and everything it spawned.
 pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, ExecError> {
+    if crate::evaluation::stopped() {
+        return Err(ExecError::Unknown("evaluation cancelled or budget exhausted".into()));
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = cmd.spawn().map_err(|e| ExecError::Unknown(format!("could not run {:?}: {e}", cmd.get_program())))?;
     let drain = |s: Option<Box<dyn Read + Send>>| {
@@ -97,12 +100,12 @@ pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, Exe
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline || crate::evaluation::stopped() => {
                 // SAFETY: killpg on the group we created with process_group(0).
                 unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("timed out after {}s", timeout.as_secs()));
+                break Err(if crate::evaluation::stopped() { "evaluation cancelled or budget exhausted".into() } else { format!("timed out after {}s", timeout.as_secs()) });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(8)),
             Err(e) => break Err(format!("waiting failed: {e}")),
@@ -125,9 +128,7 @@ pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, Exe
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
-    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
-        c.env_remove(k);
-    }
+    crate::repository::isolate_git_environment(&mut c);
     // Setu's own git calls never start background maintenance: `git fetch`/`commit` otherwise leave
     // a detached `git maintenance run --auto --detach` whose cwd is the worktree, which the
     // "processes" guard then counts as a live process in it (the suite's flaky failure).
@@ -367,9 +368,7 @@ fn rel_ok(p: &str) -> Result<()> {
 }
 
 /// Where the main worktree lives: `<project dir>/main`.
-pub fn main_dir(cfg: &ProjectConfig) -> PathBuf {
-    naming::project_dir(&cfg.repo).join("main")
-}
+pub use crate::repository::main_dir;
 
 /// Add `/<path>` lines to the repo's info/exclude (idempotent), so Setu's own symlinks never
 /// make a worktree look dirty.
@@ -611,28 +610,8 @@ pub fn create(
 /// `[worktree] adopt`/`scratch` patterns: absolute (or `~/`), no `..` or empty segments, `*` and
 /// `?` only within a segment (never `**`), a literal first segment, and two literal segments before
 /// any bare `*` segment, so no pattern can sweep up a whole home, volume or temp folder.
-pub fn validate_path_pattern(p: &str) -> Result<()> {
-    let body = p.strip_prefix("~/").map(|r| r.to_string()).or_else(|| p.strip_prefix('/').map(|r| r.to_string())).ok_or_else(|| anyhow!("pattern {p:?} must be absolute or start with ~/"))?;
-    let segs: Vec<&str> = body.split('/').collect();
-    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
-        bail!("pattern {p:?} has an empty, '.' or '..' segment");
-    }
-    if segs.iter().any(|s| s.contains("**")) {
-        bail!("pattern {p:?}: '**' is not supported; use '*' within one segment");
-    }
-    let wild = |s: &str| s.contains(['*', '?']);
-    if segs.len() < 2 || wild(segs[0]) {
-        bail!("pattern {p:?} needs a literal first segment and at least two segments");
-    }
-    // A segment of nothing but wildcards (`*`) needs two literal segments before it: `/tmp/*` or
-    // `~/*/x` would take in far more than intended, `/tmp/check-*` names what it means.
-    for (i, s) in segs.iter().enumerate() {
-        if !s.is_empty() && s.chars().all(|c| c == '*' || c == '?') && segs[..i].iter().filter(|x| !wild(x)).count() < 2 {
-            bail!("pattern {p:?}: a bare wildcard segment needs two literal segments before it");
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+pub use crate::repository::validate_path_pattern;
 
 /// One segment against a pattern segment with `*` (any run) and `?` (one character).
 fn seg_match(pat: &[char], s: &[char]) -> bool {
@@ -675,7 +654,7 @@ pub fn adopt_check(cfg: &ProjectConfig, path: &Path) -> Result<(PathBuf, String)
     let want = path.canonicalize().with_context(|| format!("resolving {}", path.display()))?;
     let entries = worktree_entries(&cfg.repo)?;
     let hit = entries.iter().map(|(p, _)| canon(p)).find(|p| *p == want).ok_or_else(|| anyhow!("{} is not a worktree of {}", want.display(), cfg.project))?;
-    let run = naming::run_name(&naming::project_dir(&cfg.repo), &hit);
+    let run = naming::run_for(cfg, &hit);
     Ok((hit, run))
 }
 
@@ -706,6 +685,8 @@ pub struct GuardInput {
     pub fetch: Fact<()>,
     /// Processes whose cwd is inside the worktree.
     pub procs: Vec<i32>,
+    /// Missing process evidence is a hard guard, including under --force.
+    pub procs_error: Option<String>,
     /// Holder of a live claim.
     pub claim: Option<String>,
     /// Some(status) when Setu's run is not stopped.
@@ -731,6 +712,7 @@ pub fn guards(i: &GuardInput) -> Vec<Reason> {
         let list: Vec<String> = i.procs.iter().take(5).map(|p| p.to_string()).collect();
         add("processes", format!("{} process(es) have their working directory inside the worktree (pid {})", i.procs.len(), list.join(", ")));
     }
+    if let Some(e) = &i.procs_error { add("processes", format!("could not verify active use: {e}")); }
     if !i.force {
         match &i.dirty {
             Fact::Known(v) if !v.is_empty() => add("dirty", format!("{} uncommitted or untracked file(s), e.g. {}", v.len(), v.iter().take(3).cloned().collect::<Vec<_>>().join(", "))),
@@ -790,8 +772,14 @@ fn collect_facts_opt(wt: &Path, ctx: FactCtx, fetch: bool) -> GuardInput {
         Err(e) => Fact::Unknown(e.to_string()),
     };
     let me = std::process::id() as i32;
-    let procs = if ctx.skip_procs { Vec::new() } else { procinfo::pids_with_cwd_under(wt).into_iter().filter(|p| *p != me).collect() };
-    GuardInput { is_main: ctx.is_main, dirty, unpushed, fetch, procs, claim: ctx.claim, running: ctx.running, force: ctx.force }
+    // Linux must establish coverage even before stopping the run. Unknown proof must not
+    // create a pending removal that would then prevent an otherwise usable run restarting.
+    let checked = if ctx.skip_procs && !cfg!(target_os = "linux") { Ok(Vec::new()) } else { procinfo::checked_pids_with_cwd_under(wt) };
+    let (procs, procs_error) = match checked {
+        Ok(pids) => (if ctx.skip_procs { Vec::new() } else { pids.into_iter().filter(|p| *p != me).collect() }, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    GuardInput { is_main: ctx.is_main, dirty, unpushed, fetch, procs, procs_error, claim: ctx.claim, running: ctx.running, force: ctx.force }
 }
 
 // ---------------------------------------------------------------- archive selection
@@ -1107,7 +1095,15 @@ fn facts_ctx(ctx: &RmCtx, skip_procs: bool) -> FactCtx {
 /// Resumable: a record at `step` continues there. The branch is never deleted.
 pub fn rm(ctx: &RmCtx) -> Result<RmOutcome> {
     let key = format!("{}/{}", ctx.project, ctx.run);
-    let existing = load_op(ctx.db, &key)?;
+    let existing = match load_op(ctx.db, &key)? {
+        // A finished removal whose path holds a live checkout again (the same run name created or
+        // adopted anew) describes the old worktree, not this one: answering "already removed" would
+        // keep the new checkout forever (and count against auto-removal's daily cap). Treat it as a
+        // fresh removal with the full guards. The old record is left as it is: a refusal persists
+        // nothing, and the new removal's first save replaces it (`put_op_tx` upserts by run key).
+        Some(r) if r.step == Step::Done && ctx.worktree.is_dir() && git(ctx.worktree, &["rev-parse", "--show-toplevel"], GIT_QUICK).is_ok_and(|o| canon(Path::new(o.text().trim())) == canon(ctx.worktree)) => None,
+        other => other,
+    };
     let mut rec = match existing {
         Some(r) if r.step == Step::Done => {
             return Ok(RmOutcome { run: key, removed: true, archive: r.archive, archived_files: r.archived_files, branch: r.branch, already: true, freeing_in_background: false });
@@ -1120,7 +1116,7 @@ pub fn rm(ctx: &RmCtx) -> Result<RmOutcome> {
         }
         None => {
             if ctx.run == "main" {
-                let g = GuardInput { is_main: true, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], claim: None, running: None, force: ctx.force };
+                let g = GuardInput { is_main: true, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], procs_error: None, claim: None, running: None, force: ctx.force };
                 return Err(Refused(guards(&g)).into());
             }
             if !ctx.worktree.is_dir() {
@@ -1541,6 +1537,16 @@ pub struct RestoreOutcome {
     pub warnings: Vec<String>,
 }
 
+fn extract_archive(archive: &Path, destination: &Path) -> Result<()> {
+    let mut cmd = Command::new("tar");
+    // GNU tar -k errors on skipped existing members. Its skip mode preserves BSD tar's
+    // intended never-overwrite outcome, without treating a skipped file as a failed restore.
+    if cfg!(target_os = "linux") { cmd.arg("-xf").arg(archive).arg("--skip-old-files"); }
+    else { cmd.arg("-xkf").arg(archive); }
+    cmd.arg("--no-same-owner").arg("-C").arg(destination);
+    exec(cmd, TAR_TIMEOUT).map(|_| ()).map_err(|e| anyhow!("restoring {}: {e}", archive.display()))
+}
+
 /// Recreate a removed worktree from its kept branch and put the archived files back. Setup
 /// steps are not rerun (dependencies come back through the project's own install).
 pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) -> Result<RestoreOutcome> {
@@ -1615,9 +1621,7 @@ pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) ->
                         warnings.push(format!("{m} already exists in the restored worktree; the archived copy was not applied"));
                     }
                 }
-                let mut cmd = Command::new("tar");
-                cmd.arg("-xkf").arg(a).arg("--no-same-owner").arg("-C").arg(&path);
-                exec(cmd, TAR_TIMEOUT).map_err(|e| anyhow!("restoring {}: {e}", a.display()))?;
+                extract_archive(a, &path)?;
             }
         }
         None => warnings.push("nothing was archived for this removal; only the branch was restored".into()),
@@ -1777,7 +1781,7 @@ pub(crate) mod tests {
     }
 
     fn input() -> GuardInput {
-        GuardInput { is_main: false, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], claim: None, running: None, force: false }
+        GuardInput { is_main: false, dirty: Fact::Known(vec![]), unpushed: Fact::Known(vec![]), fetch: Fact::Known(()), procs: vec![], procs_error: None, claim: None, running: None, force: false }
     }
 
     fn codes(i: &GuardInput) -> Vec<&'static str> {
@@ -1808,6 +1812,7 @@ pub(crate) mod tests {
             unpushed: Fact::Known(vec!["y".into()]),
             fetch: Fact::Unknown("z".into()),
             procs: vec![1],
+            procs_error: None,
             claim: Some("a".into()),
             running: Some("running".into()),
             force: false,
@@ -1823,11 +1828,13 @@ pub(crate) mod tests {
             unpushed: Fact::Known(vec!["y".into()]),
             fetch: Fact::Unknown("z".into()),
             procs: vec![1],
+            procs_error: None,
             claim: Some("a".into()),
             running: Some("running".into()),
             force: true,
         };
         assert_eq!(codes(&all), ["main", "claim", "running", "processes"]);
+        assert_eq!(codes(&GuardInput { force: true, procs_error: Some("unavailable procfs".into()), ..input() }), ["processes"]);
     }
 
     // ---- guards (facts from real repos)
@@ -2102,6 +2109,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rm_of_a_recreated_checkout_removes_it_instead_of_answering_already() {
+        let f = fx("rmagain");
+        let o = new_wt(&f, "feat/again");
+        let host = Host::default();
+        assert!(!do_rm(&f, "feat-again", &o.path, false, &host).unwrap().already);
+        assert!(!o.path.exists());
+        // The same branch is checked out again at the same path, under the same run name.
+        g(&f.repo, &["worktree", "add", "-q", &o.path.to_string_lossy(), "feat/again"]);
+        assert!(o.path.is_dir());
+        let first = load_op(&f.ops, "app/feat-again").unwrap().unwrap();
+        // With local work in it, the recreated checkout is refused, and the old record is untouched.
+        fs::write(o.path.join("wip.txt"), "unsaved").unwrap();
+        assert!(do_rm(&f, "feat-again", &o.path, false, &host).is_err());
+        assert!(o.path.join("wip.txt").exists());
+        let kept = load_op(&f.ops, "app/feat-again").unwrap().unwrap();
+        assert_eq!((kept.id, kept.step), (first.id.clone(), Step::Done), "a refusal persists nothing");
+        fs::remove_file(o.path.join("wip.txt")).unwrap();
+        let out = do_rm(&f, "feat-again", &o.path, false, &host).unwrap();
+        assert!(out.removed && !out.already, "{out:?}");
+        assert!(!o.path.exists(), "the recreated checkout is removed");
+        assert_eq!(load_op(&f.ops, "app/feat-again").unwrap().unwrap().step, Step::Done);
+        // With the checkout gone, a repeat is the ordinary idempotent answer again.
+        assert!(do_rm(&f, "feat-again", &o.path, false, &host).unwrap().already);
+    }
+
+    #[test]
     fn rm_refusals_persist_nothing_and_force_is_narrow() {
         let f = fx("rmrefuse");
         let o = new_wt(&f, "feat/n");
@@ -2358,7 +2391,7 @@ pub(crate) mod tests {
         // a crash after the statements but before the commit: nothing changed, the record still says DropState
         let crashy = Host { fail_commit: true, ..Default::default() };
         let e = do_rm(&f, "feat-t", &o.path, false, &crashy).unwrap_err();
-        assert!(e.to_string().contains("simulated crash before commit"));
+        assert!(e.to_string().contains("simulated crash before commit"), "{e:#}");
         assert_eq!(rows(&f, "app/feat-t"), (1, 1, 1), "run, lease and claim survive a rolled-back teardown");
         let rec = load_op(&f.ops, "app/feat-t").unwrap().unwrap();
         assert_eq!(rec.step, Step::DropState);
@@ -2661,5 +2694,22 @@ pub(crate) mod tests {
         let out = exec(c, Duration::from_secs(30)).unwrap();
         assert!(t.elapsed() < Duration::from_secs(6), "waited {:?}", t.elapsed());
         assert_eq!(out.text().trim(), "hi");
+    }
+
+    #[test]
+    fn archive_extraction_preserves_existing_files_and_restores_missing_files() {
+        let f = fx("extract-compat");
+        let source = f.root.join("archive-source");
+        let destination = f.root.join("archive-destination");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("existing"), "archived original").unwrap();
+        fs::write(source.join("missing"), "restore me").unwrap();
+        fs::write(destination.join("existing"), "newer checkout content").unwrap();
+        let archive = f.root.join("compat.tar");
+        write_archive(&source, &[PathBuf::from("existing"), PathBuf::from("missing")], &archive).unwrap();
+        extract_archive(&archive, &destination).unwrap();
+        assert_eq!(fs::read_to_string(destination.join("existing")).unwrap(), "newer checkout content");
+        assert_eq!(fs::read_to_string(destination.join("missing")).unwrap(), "restore me");
     }
 }

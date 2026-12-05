@@ -33,6 +33,27 @@ const LOG_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 500;
 /// Only this much of a log file's end is read for `logs`.
 const LOG_TAIL_BYTES: u64 = 512 * 1024;
+const LOG_FOLLOW_BYTES: usize = 256 * 1024;
+const LOG_FOLLOW_FILES: usize = 64;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogPosition {
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    rotation: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogCursor {
+    version: u32,
+    run: String,
+    proc: Option<String>,
+    files: BTreeMap<String, LogPosition>,
+    next: usize,
+}
 
 pub struct Daemon {
     inner: Mutex<Inner>,
@@ -686,7 +707,7 @@ impl Daemon {
             Ok((cfg.clone(), wt))
         })
         .await??;
-        let run = naming::run_name(&naming::project_dir(&cfg.repo), &worktree);
+        let run = naming::run_for(&cfg, &worktree);
         let me = Arc::clone(self);
         let (c2, w2, r2) = (cfg.clone(), worktree.clone(), run.clone());
         let (k, _) = tokio::task::spawn_blocking(move || me.register(&c2, &w2, &r2)).await??;
@@ -1458,7 +1479,7 @@ impl Daemon {
         let configs = self.lock().configs.clone();
         let (cfg, worktree) = naming::find_worktree(&configs, path)?
             .ok_or_else(|| anyhow!("{} is not inside a configured worktree", path.display()))?;
-        let run = naming::run_name(&naming::project_dir(&cfg.repo), &worktree);
+        let run = naming::run_for(&cfg, &worktree);
         Ok(format!("{}/{run}", cfg.project))
     }
 
@@ -1646,6 +1667,98 @@ impl Daemon {
         Ok(json!({ "run": k, "lines": text.lines().count(), "text": text }))
     }
 
+    /// Follow complete log lines using validated byte positions, never content deduplication.
+    /// Rotation/replacement/truncation produces an explicit gap event; overwritten bytes cannot
+    /// be reconstructed by this endpoint. Ordinary append bursts drain in bounded `more` batches.
+    pub fn logs_follow(&self, wanted: &str, proc: Option<&str>, previous: Option<Value>) -> Result<Value> {
+        let k = self.resolve(wanted)?;
+        if !self.lock().state.runs.contains_key(&k) { bail!("unknown run {k}"); }
+        if proc.is_some_and(|p| !valid_log_name(p)) { bail!("bad proc name"); }
+        let mut cursor = match previous {
+            Some(value) => {
+                let c: LogCursor = serde_json::from_value(value).map_err(|_| anyhow!("invalid log follow cursor"))?;
+                if c.version != 1 || c.run != k || c.proc.as_deref() != proc || c.files.len() > LOG_FOLLOW_FILES || c.files.keys().any(|p| !valid_log_name(p)) {
+                    bail!("log cursor does not match this run and proc selection");
+                }
+                c
+            }
+            None => LogCursor { version: 1, run: k.clone(), proc: proc.map(str::to_owned), files: BTreeMap::new(), next: 0 },
+        };
+        // Re-prove all current AND historical redaction on every response, including empty polls.
+        let secrets = split_multiline_secrets(self.redaction_set(&k)?);
+        let dir = paths::logs_dir().join(&k);
+        if let Some(p) = proc {
+            let off = self.lock().state.runs.get(&k).is_some_and(|r| r.spec.procs.iter().any(|x| x.name == p && !x.autostart) && !r.procs.iter().any(|x| x.name == p));
+            if off && !dir.join(format!("{p}.log")).exists() {
+                return Ok(json!({ "run": k, "text": format!("{p} is off (on-demand); start it with `setu start {k} {p}`\n"), "off": true, "cursor": cursor, "more": false, "events": [] }));
+            }
+        }
+        let mut names = match proc {
+            Some(p) => vec![p.to_string()],
+            None => match std::fs::read_dir(&dir) {
+                Ok(entries) => {
+                    let mut found = Vec::new();
+                    for entry in entries {
+                        let entry = entry.context("enumerating proc logs")?;
+                        if let Some(name) = entry.file_name().to_str().and_then(|s| s.strip_suffix(".log")).filter(|s| valid_log_name(s)) { found.push(name.to_string()); }
+                    }
+                    found
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e).context("reading log directory"),
+            },
+        };
+        names.sort();
+        if names.len() > LOG_FOLLOW_FILES { bail!("too many proc logs for one follow stream; select one proc"); }
+        let mut events = Vec::new();
+        let present: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        cursor.files.retain(|name, _| {
+            if present.contains(name.as_str()) { true } else {
+                events.push(format!("{name}: log removed; unread bytes may be unavailable")); false
+            }
+        });
+        if names.is_empty() {
+            return Ok(json!({ "run": k, "text": "", "cursor": cursor, "more": false, "events": events }));
+        }
+        let start = cursor.next % names.len();
+        names.rotate_left(start);
+        let mut budget = LOG_FOLLOW_BYTES;
+        let mut more = false;
+        let mut output = Vec::new();
+        let mut visited = 0;
+        let multi = proc.is_none() && names.len() > 1;
+        for name in &names {
+            if budget == 0 { more = true; break; }
+            let path = dir.join(format!("{name}.log"));
+            match follow_log_batch(&path, cursor.files.get(name), budget) {
+                Ok(batch) => {
+                    budget = budget.saturating_sub(batch.read);
+                    more |= batch.more;
+                    if let Some(event) = batch.event { events.push(format!("{name}: {event}")); }
+                    let text = redact(&String::from_utf8_lossy(&batch.bytes), &secrets);
+                    if multi { output.extend(text.lines().map(|line| format!("[{name}] {line}\n"))); }
+                    else { output.push(text); }
+                    if let Some(position) = batch.position { cursor.files.insert(name.clone(), position); }
+                    else {
+                        // The next line does not fit the remaining shared budget. Keep its
+                        // old cursor (or leave it uninitialized) and retry this file first.
+                        more = true;
+                        break;
+                    }
+                }
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+                    if cursor.files.remove(name).is_some() { events.push(format!("{name}: log removed; waiting for replacement")); }
+                }
+                Err(e) => return Err(e),
+            }
+            visited += 1;
+        }
+        cursor.next = (start + visited) % names.len();
+        let text = output.concat();
+        if text.len() > 2 * 1024 * 1024 { bail!("redacted follow response exceeds the bounded reply limit; select one proc"); }
+        Ok(json!({ "run": k, "text": text, "cursor": cursor, "more": more, "events": events }))
+    }
+
     /// Every secret value that must never leave in a log: values flagged secret in any layer,
     /// the effective env values whose name looks secret (config `[env]` included), and values
     /// that were secret before (rotated or removed). Anything unreadable fails the call: log
@@ -1775,10 +1888,13 @@ impl Daemon {
             let policy = disk::Policy { measure: !apply, measure_deps: false, include_unmanaged };
             let now = disk::now_secs();
             let mut done = Vec::new();
+            let mut blocked = Vec::new();
             let mut freed_total: i64 = 0;
             for (cfg, wt) in all_worktrees(&db, &configs, &runs) {
                 // Deepest paths first, so a nested item (.next/dev/cache) goes before its parent (.next/dev).
-                let mut eligible: Vec<_> = disk::candidates(&cfg, &wt, policy, now).into_iter().filter(|c| c.eligible).collect();
+                let candidates = disk::candidates(&cfg, &wt, policy, now);
+                blocked.extend(candidates.iter().filter(|c| !c.eligible).map(|c| json!({ "run": c.run, "path": c.path, "reason": c.reason })));
+                let mut eligible: Vec<_> = candidates.into_iter().filter(|c| c.eligible).collect();
                 eligible.sort_by_key(|c| std::cmp::Reverse(c.path.components().count()));
                 #[cfg(test)]
                 if let Some(h) = me.clean_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1800,7 +1916,7 @@ impl Daemon {
                     }
                 }
             }
-            Ok(json!({ "applied": apply, "items": done, "freed_bytes": freed_total }))
+            Ok(json!({ "applied": apply, "items": done, "blocked": blocked, "freed_bytes": freed_total }))
         })
         .await?
     }
@@ -2110,6 +2226,7 @@ impl Daemon {
 
     /// Remove one auto-removal item, after re-checking live state: pinned, or used since the snapshot.
     fn ar_remove(self: &Arc<Self>, rt: &tokio::runtime::Handle, it: &autoremove::Item) -> Result<()> {
+        if crate::evaluation::stopped() { bail!("evaluation cancelled or budget exhausted"); }
         {
             let inner = self.lock();
             let r = inner.state.runs.get(&it.key).ok_or_else(|| anyhow!("run is no longer registered"))?;
@@ -2139,28 +2256,30 @@ impl Daemon {
         let cfgs = config::load_all()?;
         let me = Arc::clone(self);
         let rt = tokio::runtime::Handle::current();
-        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let job = crate::evaluation::run(autoremove::SWEEP_BUDGET, move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
-            autoremove::sync_excludes(&cfgs);
-            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let items = autoremove::items_from(&cfgs, &runs, |_| None);
             let mut st = autoremove::load_state(&me.db)?;
             let now = crate::disk::now_secs();
+            let capped = st.removals.day == autoremove::local_day(now) && st.removals.count >= policy.daily_cap;
+            if !dry_run && !capped { autoremove::sync_excludes(&cfgs); }
             let audit = |op: &str, run: &str, extra: Value| worktree::audit("autoremove", None, op, run, extra);
             let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |s: &autoremove::AutoState| autoremove::save_state(&me.db, s);
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
-            let decisions = autoremove::sweep(&items, &policy, &mut st, &deps);
+            let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run, fetches: Default::default() };
+            let report = autoremove::sweep_batch(&items, &policy, &mut st, &deps, autoremove::SWEEP_ITEMS);
             let mut pruned = Vec::new();
             if !dry_run {
                 autoremove::save_state(&me.db, &st)?;
-                pruned = autoremove::prune_archives(&paths::archive_dir(), now);
+                if !crate::evaluation::stopped() { pruned = autoremove::prune_archives(&paths::archive_dir(), now); }
                 for p in &pruned {
                     worktree::audit("autoremove", None, "autoremove-pruned-archive", "", json!({ "archive": p }));
                 }
             }
-            Ok(json!({ "dry_run": dry_run, "decisions": decisions, "removed_today": st.removals.count, "daily_cap": policy.daily_cap, "pruned_archives": pruned.len() }))
+            Ok(json!({ "dry_run": dry_run, "decisions": report.decisions, "scan": { "scanned": report.scanned, "remaining": report.remaining, "capped": report.capped, "interrupted": report.interrupted, "cursor": report.cursor }, "removed_today": st.removals.count, "daily_cap": policy.daily_cap, "pruned_archives": pruned.len() }))
         });
-        tokio::time::timeout(Duration::from_secs(3600), job).await.map_err(|_| anyhow!("auto-remove evaluation timed out after an hour"))??
+        job.await?
     }
 
     /// `setu autoremove --plan`: evaluate every run with the normal thresholds but no grace period,
@@ -2172,16 +2291,18 @@ impl Daemon {
         let runs = self.lock().state.runs.clone();
         let cfgs = config::load_all()?;
         let me = Arc::clone(self);
-        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let job = crate::evaluation::run(Duration::from_secs(3 * 3600), move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
             autoremove::sync_excludes(&cfgs);
-            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let items = autoremove::items_from(&cfgs, &runs, |_| None);
             let now = crate::disk::now_secs();
             let audit = |_: &str, _: &str, _: Value| {};
             let remove = |_: &autoremove::Item| -> Result<()> { bail!("a plan never removes") };
             let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
+            let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: true, fetches: Default::default() };
             let (plan, decisions) = autoremove::make_plan(&items, &policy, &deps);
+            if crate::evaluation::stopped() { bail!("making the plan cancelled or budget exhausted; no partial plan saved"); }
             autoremove::save_plan(&me.db, (!plan.entries.is_empty()).then_some(&plan))?;
             if !plan.entries.is_empty() {
                 worktree::audit("autoremove", None, "autoremove-planned", "", json!({ "plan": plan.id, "entries": plan.entries.len() }));
@@ -2197,7 +2318,7 @@ impl Daemon {
                 "unmanaged": unmanaged,
             }))
         });
-        tokio::time::timeout(Duration::from_secs(3 * 3600), job).await.map_err(|_| anyhow!("making the plan timed out after three hours"))??
+        job.await?
     }
 
     /// Read-only: the stored plan, or null.
@@ -2224,21 +2345,22 @@ impl Daemon {
         let cfgs = config::load_all()?;
         let me = Arc::clone(self);
         let rt = tokio::runtime::Handle::current();
-        let job = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let job = crate::evaluation::run(Duration::from_secs(6 * 3600), move || -> Result<Value> {
             let _guard = me.ar_lock.try_lock().map_err(|_| anyhow!("an auto-remove evaluation is already running"))?;
             // Consumed up front: a plan is approved once, even if this run is interrupted.
             autoremove::save_plan(&me.db, None)?;
             autoremove::sync_excludes(&cfgs);
-            let items = autoremove::items_from(&cfgs, &runs, |k| claims::live_holder(&me.db, k, claims::now()));
+            let items = autoremove::items_from(&cfgs, &runs, |_| None);
             let audit = |op: &str, run: &str, extra: Value| worktree::audit("autoremove", None, op, run, extra);
             let remove = |it: &autoremove::Item| me.ar_remove(&rt, it);
             let save = |_: &autoremove::AutoState| -> Result<()> { Ok(()) };
-            let deps = autoremove::Deps { now, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
+            let claim = |k: &str| claims::live_holder(&me.db, k, claims::now());
+            let deps = autoremove::Deps { now, claim: &claim, day: autoremove::local_day(now), gh: &autoremove::real_gh, audit: &audit, remove: &remove, save: &save, dry_run: false, fetches: Default::default() };
             let decisions = autoremove::apply_plan(&plan, &items, &policy, &deps);
             let removed = decisions.iter().filter(|d| d.action == "removed").count();
-            Ok(json!({ "plan": plan.id, "decisions": decisions, "removed": removed }))
+            Ok(json!({ "plan": plan.id, "decisions": decisions, "removed": removed, "interrupted": crate::evaluation::stopped() }))
         });
-        tokio::time::timeout(Duration::from_secs(6 * 3600), job).await.map_err(|_| anyhow!("applying the plan timed out after six hours"))??
+        job.await?
     }
 
     pub fn claim(&self, actor: &str, client: Option<&str>, wanted: &str, holder: &str, pid: Option<i32>) -> Result<Value> {
@@ -2339,6 +2461,96 @@ fn tail_lines(path: &Path, n: usize) -> Result<Vec<String>> {
     Ok(lines[skip..].iter().map(|l| l.to_string()).collect())
 }
 
+fn valid_log_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+struct FollowLogBatch {
+    position: Option<LogPosition>,
+    bytes: Vec<u8>,
+    read: usize,
+    more: bool,
+    event: Option<&'static str>,
+}
+
+fn log_rotation_stamp(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut p = path.as_os_str().to_owned(); p.push(".rot");
+    let m = std::fs::metadata(PathBuf::from(p)).ok()?;
+    Some(format!("{}:{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+fn follow_log_batch(path: &Path, previous: Option<&LogPosition>, budget: usize) -> Result<FollowLogBatch> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let mut file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    let rotation = log_rotation_stamp(path);
+    let mut event = None;
+    let initial = previous.is_none();
+    let offset = match previous {
+        Some(p) if p.dev != before.dev() || p.ino != before.ino() || p.rotation != rotation => {
+            event = Some("log rotated or replaced; stream reset, overwritten unread bytes may be unavailable"); 0
+        }
+        Some(p) if p.offset > before.len() => {
+            event = Some("log truncated; stream reset, overwritten unread bytes may be unavailable"); 0
+        }
+        Some(p) => p.offset,
+        None => before.len().saturating_sub(budget as u64),
+    };
+    if !initial && offset > 0 {
+        file.seek(SeekFrom::Start(offset - 1))?;
+        let mut byte = [0]; file.read_exact(&mut byte)?;
+        if byte[0] != b'\n' { bail!("log cursor is not at a complete line boundary; restart follow after truncation"); }
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(before.len().saturating_sub(offset).min(budget as u64)).read_to_end(&mut bytes)?;
+    let read = bytes.len();
+    let after = file.metadata()?;
+    let rotation_after = log_rotation_stamp(path);
+    if after.dev() != before.dev() || after.ino() != before.ino() || after.len() < offset + read as u64 || rotation_after != rotation {
+        return Ok(FollowLogBatch { position: Some(LogPosition { dev: after.dev(), ino: after.ino(), offset: 0, rotation: rotation_after }), bytes: Vec::new(), read,
+            more: true, event: Some("log changed during read; stream reset, overwritten unread bytes may be unavailable") });
+    }
+    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if complete == 0 && read == budget {
+        if budget < LOG_FOLLOW_BYTES {
+            return Ok(FollowLogBatch { position: None, bytes: Vec::new(), read, more: true, event: None });
+        }
+        bail!("log line exceeds the bounded follow limit; no partial line was delivered");
+    }
+    let mut start = 0;
+    if initial {
+        // A tail seek can begin inside a line/secret: discard that entire line before delivery.
+        if offset > 0 { start = bytes.iter().position(|b| *b == b'\n').map_or(complete, |i| i + 1); }
+        let ends: Vec<usize> = bytes[start..complete].iter().enumerate().filter_map(|(i, b)| (*b == b'\n').then_some(start + i + 1)).collect();
+        if ends.len() > 100 { start = ends[ends.len() - 101]; }
+    }
+    let next = offset + complete as u64;
+    let more = offset + (read as u64) < before.len();
+    Ok(FollowLogBatch { position: Some(LogPosition { dev: before.dev(), ino: before.ino(), offset: next, rotation }), bytes: bytes[start..complete].to_vec(), read, more, event })
+}
+
+/// Batches end on line boundaries, so a multi-line secret (a PEM key, JSON credentials) can be
+/// split across two responses and never match whole. Each of its lines is therefore also redacted
+/// on its own: the whole value still goes first (longest first in `redact`), and every line that
+/// carries any letter or digit and is at least 4 characters long matches wherever it lands.
+fn split_multiline_secrets(secrets: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(secrets.len());
+    for (name, value) in secrets {
+        if value.contains('\n') {
+            for line in value.lines().map(str::trim) {
+                if line.len() >= 4 && line.chars().any(char::is_alphanumeric) {
+                    out.push((name.clone(), line.to_string()));
+                }
+            }
+        }
+        out.push((name, value));
+    }
+    out
+}
+
 /// Replace every occurrence of each secret value with `[redacted:NAME]`. Only empty values are
 /// skipped (callers decide which guessed values are too short to be worth redacting); longer
 /// values go first so a prefix cannot expose the rest.
@@ -2355,9 +2567,8 @@ pub fn redact(text: &str, secrets: &[(String, String)]) -> String {
 fn all_worktrees(db: &Db, configs: &[ProjectConfig], runs: &BTreeMap<String, RunRecord>) -> Vec<(ProjectConfig, disk::WorktreeInfo)> {
     let mut out = Vec::new();
     for cfg in configs {
-        let pdir = naming::project_dir(&cfg.repo);
         for wt in naming::list_worktrees(&cfg.repo).unwrap_or_default() {
-            let run = naming::run_name(&pdir, &wt);
+            let run = naming::run_for(cfg, &wt);
             let rec = runs.get(&format!("{}/{run}", cfg.project));
             out.push((
                 cfg.clone(),
@@ -2606,6 +2817,11 @@ pub fn port_holder(port: u16) -> Option<String> {
 /// (IPv4 and IPv6 sockets, so both work as with v1's Caddy; loopback-only peers
 /// are enforced by the proxy) and fall back to loopback :7777 on both 127.0.0.1 and ::1.
 async fn bind_proxy() -> Result<(Vec<tokio::net::TcpListener>, &'static str, u16, globalcfg::ProxyBinding)> {
+    if crate::cloud::enabled() {
+        let port = globalcfg::GlobalConfig::load()?.proxy_port.unwrap_or(globalcfg::FALLBACK_PROXY_PORT);
+        let ls = crate::proxy::bind_loopback(port).with_context(|| format!("binding cloud proxy on 127.0.0.1:{port}; choose a free proxy_port in local config"))?;
+        return Ok((ls, "127.0.0.1", port, globalcfg::ProxyBinding { port, fallback_reason: None }));
+    }
     if let Some(p) = globalcfg::GlobalConfig::load().ok().and_then(|c| c.proxy_port) {
         let (ls, ip) = if p < 1024 {
             (crate::proxy::bind_wildcard(p).with_context(|| format!("binding the proxy on port {p}"))?, "*")
@@ -2695,19 +2911,21 @@ pub async fn run() -> Result<i32> {
     let dns_port = crate::globalcfg::GlobalConfig::load().map(|c| c.dns_port).unwrap_or(15353);
     let domains = dns_domains();
     domains_refresh(&daemon.lock().configs);
-    tokio::spawn(async move {
-        if let Err(e) = crate::dns::serve(dns_port, domains).await {
-            eprintln!("setu: DNS on 127.0.0.1:{dns_port} unavailable: {e:#}");
-        }
-    });
+    if !crate::cloud::enabled() {
+        tokio::spawn(async move {
+            if let Err(e) = crate::dns::serve(dns_port, domains).await {
+                eprintln!("setu: DNS on 127.0.0.1:{dns_port} unavailable: {e:#}");
+            }
+        });
+    }
     eprintln!("setu daemon: proxy on http://{bind_ip}:{proxy_port}, socket {}", paths::socket_path().display());
     // Serving now: bring an installed Setu.app up to the bundled version (never quits or opens it).
     let app_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
+    if !crate::cloud::enabled() {
         let pending = app_pending.clone();
         tokio::spawn(async move { pending.store(update_app(true).await, std::sync::atomic::Ordering::SeqCst) });
     }
-    let watch = crate::selfupdate::Watch::from_env();
+    let watch = (!crate::cloud::enabled()).then(crate::selfupdate::Watch::from_env).flatten();
     if let Some(w) = &watch {
         eprintln!("setu daemon: watching {} for an upgrade", w.path().display());
     }
@@ -2794,13 +3012,17 @@ pub async fn run() -> Result<i32> {
     }
     // An upgrade restart (the binary was replaced) never stops dev servers, whatever
     // `stop_runs_on_exit` says: the next daemon adopts them.
-    if exit_code == 0 && globalcfg::GlobalConfig::load().is_ok_and(|c| c.stop_runs_on_exit) {
+    let mut shutdown_failed = false;
+    if exit_code == 0 && (crate::cloud::enabled() || globalcfg::GlobalConfig::load().is_ok_and(|c| c.stop_runs_on_exit)) {
         eprintln!("setu daemon: stopping Setu-started runs (stop_runs_on_exit)");
         for k in daemon.running_keys() {
             if daemon.is_external_run(&k) {
                 continue;
             }
-            let _ = daemon.stop(&k, RunStatus::Stopped).await;
+            if let Err(e) = daemon.stop(&k, RunStatus::Stopped).await {
+                eprintln!("setu: could not stop owned run {k}: {e:#}");
+                shutdown_failed = true;
+            }
         }
     } else {
         eprintln!("setu daemon: exiting; running dev servers stay up and are adopted by the next daemon");
@@ -2811,6 +3033,7 @@ pub async fn run() -> Result<i32> {
     }
     let _ = std::fs::remove_file(globalcfg::proxy_binding_path());
     let _ = std::fs::remove_file(paths::socket_path());
+    if crate::cloud::enabled() && shutdown_failed { bail!("foreground shutdown could not stop every owned run; the task supervisor must reap the task namespace"); }
     Ok(exit_code)
 }
 
@@ -3102,6 +3325,104 @@ mod tests {
         std::fs::write(&sp, "API_TOKEN = CANARY-LINE-{X}\n").unwrap();
         let e = f.d.env_effective("r").unwrap_err();
         assert!(!format!("{e:#}").contains("CANARY"), "{e:#}");
+    }
+
+    #[test]
+    fn logs_follow_preserves_repetitions_bursts_and_complete_secret_lines() {
+        use std::io::Write;
+        let f = fixture(&[], "");
+        let dir = paths::logs_dir().join(&f.k);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("web.log");
+        std::fs::write(&path, "same\n".repeat(100)).unwrap();
+        let first = f.d.logs_follow(&f.k, Some("web"), None).unwrap();
+        assert_eq!(first["text"].as_str().unwrap().lines().count(), 100);
+        let mut cursor = first["cursor"].clone();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"same\n").unwrap();
+        for i in 0..50_000 { writeln!(file, "burst-{i:05}").unwrap(); }
+        file.flush().unwrap();
+        let mut delivered = Vec::new();
+        let mut batches = 0;
+        loop {
+            let out = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+            delivered.extend(out["text"].as_str().unwrap().lines().map(str::to_owned));
+            cursor = out["cursor"].clone();
+            batches += 1;
+            assert!(batches < 10);
+            if out["more"] != true { break; }
+        }
+        assert!(batches > 1, "large bursts must be bounded and immediately drainable");
+        assert_eq!(delivered.len(), 50_001);
+        assert_eq!(delivered[0], "same");
+        assert_eq!(delivered[50_000], "burst-49999");
+        env::write_var(&env::Scope::Project("tp".into()), "API_TOKEN", "SECRET-STREAM-CANARY", Some(true)).unwrap();
+        file.write_all(b"SECRET-").unwrap(); file.flush().unwrap();
+        let partial = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+        assert_eq!(partial["text"], "");
+        cursor = partial["cursor"].clone();
+        file.write_all(b"STREAM-CANARY\n").unwrap(); file.flush().unwrap();
+        let complete = f.d.logs_follow(&f.k, Some("web"), Some(cursor.clone())).unwrap();
+        assert_eq!(complete["text"], "[redacted:API_TOKEN]\n");
+        cursor["files"]["web"]["offset"] = json!(1);
+        assert!(f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap_err().to_string().contains("line boundary"));
+        // A multi-line secret is redacted line by line, even when a batch boundary splits it.
+        env::write_var(&env::Scope::Project("tp".into()), "API_TOKEN", "-----BEGIN KEY-----\nMULTILINE-PART-ONE\nPART-TWO-CANARY\n-----END KEY-----", Some(true)).unwrap();
+        let mut cursor = f.d.logs_follow(&f.k, Some("web"), None).unwrap()["cursor"].clone();
+        file.write_all(b"before\n-----BEGIN KEY-----\nMULTILINE-PART-ONE\n").unwrap(); file.flush().unwrap();
+        let head = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+        cursor = head["cursor"].clone();
+        file.write_all(b"PART-TWO-CANARY\n-----END KEY-----\n{\nafter\n").unwrap(); file.flush().unwrap();
+        let tail = f.d.logs_follow(&f.k, Some("web"), Some(cursor)).unwrap();
+        let text = format!("{}{}", head["text"].as_str().unwrap(), tail["text"].as_str().unwrap());
+        assert!(!text.contains("MULTILINE-PART-ONE") && !text.contains("PART-TWO-CANARY") && !text.contains("BEGIN KEY"), "{text}");
+        assert!(text.starts_with("before\n") && text.ends_with("{\nafter\n"), "unrelated lines pass through: {text}");
+    }
+
+    #[test]
+    fn logs_follow_reports_rotation_truncation_and_refuses_unsafe_redaction() {
+        let f = fixture(&[], "");
+        let dir = paths::logs_dir().join(&f.k);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("web.log");
+        std::fs::write(&path, "before\n").unwrap();
+        let first = f.d.logs_follow(&f.k, Some("web"), None).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let truncated = f.d.logs_follow(&f.k, Some("web"), Some(first["cursor"].clone())).unwrap();
+        assert!(truncated["events"][0].as_str().unwrap().contains("truncated"));
+        std::fs::write(&path, "after\n").unwrap();
+        let after = f.d.logs_follow(&f.k, Some("web"), Some(truncated["cursor"].clone())).unwrap();
+        assert_eq!(after["text"], "after\n");
+        supervisor::rotate_log(&path, 1).unwrap();
+        let rotated = f.d.logs_follow(&f.k, Some("web"), Some(after["cursor"].clone())).unwrap();
+        assert!(rotated["events"][0].as_str().unwrap().contains("rotated"));
+        let (_, secret_path) = env::Scope::Project("tp".into()).paths();
+        std::fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+        std::fs::write(secret_path, "TOKEN = invalid-secret-TOML\n").unwrap();
+        let error = f.d.logs_follow(&f.k, Some("web"), Some(rotated["cursor"].clone())).unwrap_err();
+        assert!(!format!("{error:#}").contains("invalid-secret-TOML"));
+        assert!(format!("{error:#}").contains("could not be read"));
+    }
+
+    #[test]
+    fn logs_follow_defers_a_line_that_only_exceeds_the_remaining_shared_budget() {
+        use std::io::Write;
+        let f = fixture(&[], "");
+        let dir = paths::logs_dir().join(&f.k);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b"] { std::fs::write(dir.join(format!("{name}.log")), "before\n").unwrap(); }
+        let first = f.d.logs_follow(&f.k, None, None).unwrap();
+        let mut a = std::fs::OpenOptions::new().append(true).open(dir.join("a.log")).unwrap();
+        a.write_all("a".repeat(LOG_FOLLOW_BYTES - 9).as_bytes()).unwrap();
+        a.write_all(b"\n").unwrap(); a.flush().unwrap();
+        let mut b = std::fs::OpenOptions::new().append(true).open(dir.join("b.log")).unwrap();
+        b.write_all(format!("{}\n", "b".repeat(128)).as_bytes()).unwrap(); b.flush().unwrap();
+        let partial = f.d.logs_follow(&f.k, None, Some(first["cursor"].clone())).unwrap();
+        assert_eq!(partial["more"], true);
+        assert_eq!(partial["cursor"]["files"]["b"]["offset"], 7);
+        let drained = f.d.logs_follow(&f.k, None, Some(partial["cursor"].clone())).unwrap();
+        assert!(drained["text"].as_str().unwrap().contains(&format!("[b] {}\n", "b".repeat(128))));
+        assert_eq!(drained["more"], false);
     }
 
     #[tokio::test(flavor = "current_thread")]

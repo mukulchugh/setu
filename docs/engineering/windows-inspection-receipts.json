@@ -1,0 +1,302 @@
+{
+  "source_sha": "7a105720db58b8a338e8a285106fefb82fe369c3",
+  "branch": "feat/windows-cli-core",
+  "reference_source_sha": "cae57c2367e1aaed0543eca665223a519290d0d7",
+  "outcome": "partial: real inspection-only Windows PEs; full runtime and native qualification blocked",
+  "native_windows_runtime_tested": false,
+  "artifacts": [
+    {
+      "target": "x86_64-pc-windows-gnu",
+      "archive": "setu-7a10572-x86_64-pc-windows-gnu-inspection-only.zip",
+      "bytes": 478382,
+      "sha256": "8f03b042da93cea3fbac21ce69c6a84aef15e448d90bed9a56a9b7379b761cda",
+      "binary_sha256": "789765d10f213d048ca4a3cf99a591323149b0e055f69d358d1f136f51e5d072",
+      "native_execution": "NOT RUN",
+      "mode": "inspection-only"
+    },
+    {
+      "target": "aarch64-pc-windows-gnullvm",
+      "archive": "setu-7a10572-aarch64-pc-windows-gnullvm-inspection-only.zip",
+      "bytes": 413307,
+      "sha256": "80c590ea239fe57164511b8ba8d8ec131e607200e49ae735c690a996289a9df7",
+      "binary_sha256": "82f5aed446fe5905c19b2d257135c44022a6aa683ba852b72d03decd276294cb",
+      "native_execution": "NOT RUN",
+      "mode": "inspection-only"
+    },
+    {
+      "archive": "setu-7a105720db58b8a338e8a285106fefb82fe369c3-source.tar.gz",
+      "sha256": "c274deed0b35ff7fad8d9420e3a7e26ba30a6c79958963ee93934b298af38ca7",
+      "bytes": 6615148,
+      "source_sha": "7a105720db58b8a338e8a285106fefb82fe369c3",
+      "tracked_archive_members": 239
+    }
+  ],
+  "pe_validation": {
+    "source_sha": "7a105720db58b8a338e8a285106fefb82fe369c3",
+    "source_tree_clean": true,
+    "mode": "explicit inspection-only",
+    "full_windows_runtime": "compile blocked; unsupported",
+    "native_runner": {
+      "platform": "Linux",
+      "machine": "x86_64",
+      "windows_native": false,
+      "wine": null,
+      "wine64": null,
+      "pwsh": null
+    },
+    "artifacts": [
+      {
+        "target": "x86_64-pc-windows-gnu",
+        "machine_hex": "0x8664",
+        "format": "PE32+ console executable",
+        "sections": 6,
+        "bytes": 995840,
+        "sha256": "789765d10f213d048ca4a3cf99a591323149b0e055f69d358d1f136f51e5d072",
+        "binary": "/workspace/setu-windows-core/target/x86_64-pc-windows-gnu/release/setu.exe",
+        "imports": [
+          "bcryptprimitives.dll",
+          "KERNEL32.dll",
+          "ntdll.dll",
+          "api-ms-win-core-synch-l1-2-0.dll",
+          "api-ms-win-crt-heap-l1-1-0.dll",
+          "api-ms-win-crt-locale-l1-1-0.dll",
+          "api-ms-win-crt-runtime-l1-1-0.dll",
+          "api-ms-win-crt-stdio-l1-1-0.dll",
+          "api-ms-win-crt-string-l1-1-0.dll",
+          "api-ms-win-crt-environment-l1-1-0.dll",
+          "api-ms-win-crt-math-l1-1-0.dll"
+        ],
+        "non_system_dll_imports": [],
+        "authenticode": "absent; certificate table empty",
+        "native_execution": "NOT RUN",
+        "minimum_os": "not qualified; linker subsystem version is not a compatibility proof"
+      },
+      {
+        "target": "aarch64-pc-windows-gnullvm",
+        "machine_hex": "0xaa64",
+        "format": "PE32+ console executable",
+        "sections": 6,
+        "bytes": 798208,
+        "sha256": "82f5aed446fe5905c19b2d257135c44022a6aa683ba852b72d03decd276294cb",
+        "binary": "/workspace/setu-windows-core/target/aarch64-pc-windows-gnullvm/release/setu.exe",
+        "imports": [
+          "bcryptprimitives.dll",
+          "KERNEL32.dll",
+          "ntdll.dll",
+          "api-ms-win-core-synch-l1-2-0.dll",
+          "api-ms-win-crt-stdio-l1-1-0.dll",
+          "api-ms-win-crt-locale-l1-1-0.dll",
+          "api-ms-win-crt-runtime-l1-1-0.dll",
+          "api-ms-win-crt-heap-l1-1-0.dll",
+          "api-ms-win-crt-private-l1-1-0.dll",
+          "api-ms-win-crt-string-l1-1-0.dll",
+          "api-ms-win-crt-math-l1-1-0.dll",
+          "api-ms-win-crt-environment-l1-1-0.dll"
+        ],
+        "non_system_dll_imports": [],
+        "authenticode": "absent; certificate table empty",
+        "native_execution": "NOT RUN",
+        "minimum_os": "not qualified; linker subsystem version is not a compatibility proof"
+      }
+    ]
+  },
+  "commands": [
+    {
+      "name": "final-inspection-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--no-default-features",
+        "--features",
+        "inspect-only",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 2.076,
+      "warnings": 0,
+      "log": "final-inspection-tests.log",
+      "sha256": "d73023feb79eb9aec0150de4f75abd4e9c2fcc15843096a8ea13df80af0cf26f"
+    },
+    {
+      "name": "final-inspection-host-build",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--no-default-features",
+        "--features",
+        "inspect-only"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 1.326,
+      "warnings": 0,
+      "log": "final-inspection-host-build.log",
+      "sha256": "84227bec4016e9eb4e45474762d2d035f8a329eeb5b31594f98a6030015c9a9f"
+    },
+    {
+      "name": "final-inspection-host-e2e",
+      "command": [
+        "python3",
+        "crates/setu/e2e/windows-inspection-e2e.py",
+        "/workspace/setu-windows-core/target/debug/setu"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 10.258,
+      "warnings": 0,
+      "log": "final-inspection-host-e2e.log",
+      "sha256": "2bad8aa5cdfc78d5a17381afbaaeafff0541c5449d7dcf206b6563fa65b57134"
+    },
+    {
+      "name": "final-unix-shared-regression",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--",
+        "config::tests",
+        "project::tests",
+        "repository::tests",
+        "env::tests::secret_detection",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 9.646,
+      "warnings": 0,
+      "log": "final-unix-shared-regression.log",
+      "sha256": "81a2ebcec5a152b627f158a9db0044d56d4df5773355e15d1cfc0640fe7d3952"
+    },
+    {
+      "name": "final-windows-x64-build",
+      "command": [
+        "cargo",
+        "zigbuild",
+        "--locked",
+        "--release",
+        "--target",
+        "x86_64-pc-windows-gnu",
+        "--no-default-features",
+        "--features",
+        "inspect-only"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 13.269,
+      "warnings": 0,
+      "log": "final-windows-x64-build.log",
+      "sha256": "be99a83a962353cfe12bacb8375aab1aacee7eaf913b28982d6bae43d0bc4870"
+    },
+    {
+      "name": "final-windows-arm64-build",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "--target",
+        "aarch64-pc-windows-gnullvm",
+        "--no-default-features",
+        "--features",
+        "inspect-only"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 14.411,
+      "warnings": 0,
+      "log": "final-windows-arm64-build.log",
+      "sha256": "9175e399b31081d026ca842df2f6a4cf8a76d8ddcaecd5e548ac9cf7654539f8"
+    },
+    {
+      "name": "final-windows-x64-test-harness",
+      "command": [
+        "cargo",
+        "zigbuild",
+        "--locked",
+        "--tests",
+        "--target",
+        "x86_64-pc-windows-gnu",
+        "--no-default-features",
+        "--features",
+        "inspect-only"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 1.372,
+      "warnings": 0,
+      "log": "final-windows-x64-test-harness.log",
+      "sha256": "48a1654f4015d323f000ea1d5edb45491a848a6120491ca4defd8bec5106682f"
+    },
+    {
+      "name": "final-windows-msvc-check",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "--no-default-features",
+        "--features",
+        "inspect-only"
+      ],
+      "exit": 0,
+      "expected_exit": 0,
+      "elapsed_seconds": 0.415,
+      "warnings": 0,
+      "log": "final-windows-msvc-check.log",
+      "sha256": "9a37017dc2821cfcb0c680232cf13aa1132a34eb85efb9f24caa085ee2516d18"
+    },
+    {
+      "name": "final-windows-runtime-refusal",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "--target",
+        "x86_64-pc-windows-gnu"
+      ],
+      "exit": 101,
+      "expected_exit": 101,
+      "elapsed_seconds": 0.87,
+      "warnings": 0,
+      "log": "final-windows-runtime-refusal.log",
+      "sha256": "a1d61b5612d2ddf507f031a797cf476b32fe60ac9e30343cb1c7cee31be78bc7"
+    }
+  ],
+  "tests": {
+    "inspection": {
+      "passed": 56,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0,
+      "platform": "Linux"
+    },
+    "shared_unix": {
+      "passed": 35,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 358,
+      "platform": "Linux"
+    },
+    "cli_e2e": {
+      "repositories": 2,
+      "platform": "Linux",
+      "filesystem_fingerprint_unchanged": true,
+      "owned_child_timeout_seconds": 10.011,
+      "native_windows_proof": false
+    },
+    "windows_test_harness": "cross-linked only; NOT EXECUTED",
+    "full_linux_suite": "NOT RUN; prior failures remain open"
+  },
+  "reference_preservation": {
+    "files_verified": 47,
+    "original_bundle_sha256": "eccb74d7a55dbf5606d3f49bd33ac09ccba41fd1bab1b8184d2e4a01b359c885",
+    "reference_checkout_clean": true
+  },
+  "release_decision": "NO-GO for full platform/runtime parity",
+  "delivery": "cloud artifacts only; no Library retry"
+}
