@@ -263,6 +263,99 @@ fn skip(reason: impl Into<String>, quiet: bool) -> Verdict {
 /// Is there a merged PR for this branch, by `gh`? Some PR in the list must have a `mergedAt`, a head
 /// equal to the local HEAD (commits added after the merge are not the merge), the same base branch we
 /// compare against, and (when origin's owner is known) a head repository owned by origin's owner.
+/// Merged pull requests fetched in one call per sweep.
+const GH_BATCH: usize = 1000;
+const GH_BATCH_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// `gh pr list --state merged` for the repository, newest first, as one JSON array.
+pub fn real_gh_merged(main: &Path) -> std::result::Result<String, String> {
+    let mut c = Command::new("gh");
+    c.current_dir(main)
+        .args(["pr", "list", "--state", "merged", "--limit", &GH_BATCH.to_string(), "--json", "number,headRefName,headRefOid,mergedAt,baseRefName,headRepositoryOwner"])
+        .env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1");
+    if let Some(p) = crate::globalcfg::login_path() {
+        c.env("PATH", p);
+    }
+    worktree::exec(c, GH_BATCH_TIMEOUT).map(|o| o.text()).map_err(|e| e.to_string())
+}
+
+/// Merged-PR lookups for one sweep. One call lists the repository's latest merged pull requests;
+/// each branch is then answered from that list when the list can decide it, and by the
+/// per-branch call otherwise. A sweep used to make one `gh` call (about half a second) for every
+/// clean, pushed worktree it could not prove merged offline.
+///
+/// The list decides a branch when it holds a matching pull request, or when it is complete: it
+/// has fewer than `GH_BATCH` entries, or its oldest merge is older than the branch's head commit
+/// (a pull request with that head cannot have merged before the commit existed). A list that
+/// cannot decide never answers "not merged"; it falls back. Skewed commit dates can only make it
+/// fall back or keep a worktree, never call one merged.
+pub struct MergedPrs<'a> {
+    all: &'a dyn Fn(&Path) -> std::result::Result<String, String>,
+    one: &'a dyn Fn(&Path, &str) -> std::result::Result<String, String>,
+    lists: std::cell::RefCell<BTreeMap<PathBuf, Option<PrList>>>,
+}
+
+struct PrList {
+    prs: Vec<Value>,
+    complete: bool,
+    oldest_merge: Option<i64>,
+}
+
+impl<'a> MergedPrs<'a> {
+    pub fn new(all: &'a dyn Fn(&Path) -> std::result::Result<String, String>, one: &'a dyn Fn(&Path, &str) -> std::result::Result<String, String>) -> Self {
+        MergedPrs { all, one, lists: Default::default() }
+    }
+
+    /// Same answer as the per-branch call: a JSON array of this branch's merged pull requests
+    /// (possibly only those the decision needs), or the error.
+    pub fn lookup(&self, main: &Path, branch: &str) -> std::result::Result<String, String> {
+        let mut lists = self.lists.borrow_mut();
+        let list = lists.entry(main.to_path_buf()).or_insert_with(|| {
+            let out = (self.all)(main).ok()?;
+            let prs = serde_json::from_str::<Value>(&out).ok()?.as_array()?.clone();
+            let oldest_merge = prs.iter().filter_map(|p| p["mergedAt"].as_str().and_then(unix_from_rfc3339)).min();
+            Some(PrList { complete: prs.len() < GH_BATCH, oldest_merge, prs })
+        });
+        if let Some(list) = list {
+            let mine: Vec<&Value> = list.prs.iter().filter(|p| p["headRefName"].as_str() == Some(branch)).collect();
+            let decided = !mine.is_empty() || list.complete || list.oldest_merge.zip(head_time(main, branch)).is_some_and(|(oldest, head)| oldest < head);
+            if decided {
+                return Ok(Value::from(mine.into_iter().cloned().collect::<Vec<_>>()).to_string());
+            }
+        }
+        drop(lists);
+        (self.one)(main, branch)
+    }
+}
+
+/// Committer time of a local branch's head, from the main worktree.
+fn head_time(main: &Path, branch: &str) -> Option<i64> {
+    if branch.starts_with('-') {
+        return None;
+    }
+    git(main, &["log", "-1", "--format=%ct", &format!("refs/heads/{branch}"), "--"], GIT_QUICK).ok()?.text().trim().parse().ok()
+}
+
+/// `2026-12-05T10:12:49Z` (what GitHub returns) to unix seconds. None for any other shape.
+fn unix_from_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
 fn gh_says_merged(out: &str, local_head: &str, base_branch: &str, origin_owner: Option<&str>) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(out) else { return false };
     let Some(list) = v.as_array() else { return false };
@@ -1566,6 +1659,130 @@ mod tests {
         assert_eq!(report.decisions[0].action, "deferred");
         assert_eq!(st.candidates.get(&it.key), Some(&candidate));
         assert_eq!(st.cursor.as_deref(), Some(it.key.as_str()));
+    }
+
+    #[test]
+    fn rfc3339_from_github_converts_exactly_and_rejects_other_shapes() {
+        assert_eq!(unix_from_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_from_rfc3339("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(unix_from_rfc3339("2026-12-05T10:12:49Z"), Some(1_796_465_569));
+        for bad in ["", "2026-12-05", "2026-12-05T10:12:49+05:30", "2026-13-05T10:12:49Z", "2026-12-05 10:12:49Z", "abcd-12-05T10:12:49Z"] {
+            assert_eq!(unix_from_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn merged_pr_list_answers_what_it_can_decide_and_falls_back_otherwise() {
+        let f = fx("prlist");
+        let o = new_wt(&f, "feat/listed");
+        let head = push_commit(&o, "x.txt");
+        let main = worktree::main_dir(&f.cfg);
+        let pr = |branch: &str, oid: &str, at: &str| json!({ "number": 1, "headRefName": branch, "headRefOid": oid, "mergedAt": at, "baseRefName": "main", "headRepositoryOwner": { "login": "me" } });
+        let one_calls = std::cell::Cell::new(0);
+        let one = |_: &Path, b: &str| -> std::result::Result<String, String> {
+            one_calls.set(one_calls.get() + 1);
+            Ok(json!([pr(b, "from-one", "2026-01-01T00:00:00Z")]).to_string())
+        };
+        let parse = |out: String| serde_json::from_str::<Value>(&out).unwrap();
+        // A short (complete) list: a listed branch and an absent one are both decided by the list.
+        let all_calls = std::cell::Cell::new(0);
+        let short = || json!([pr("feat/listed", &head, "2026-12-01T00:00:00Z"), pr("other", "o", "2020-01-01T00:00:00Z")]).to_string();
+        let all = |_: &Path| -> std::result::Result<String, String> { all_calls.set(all_calls.get() + 1); Ok(short()) };
+        let prs = MergedPrs::new(&all, &one);
+        assert_eq!(parse(prs.lookup(&main, "feat/listed").unwrap())[0]["headRefOid"], head.as_str());
+        assert_eq!(parse(prs.lookup(&main, "feat/absent").unwrap()), json!([]));
+        assert_eq!((all_calls.get(), one_calls.get()), (1, 0), "one list call per evaluation, no per-branch calls");
+        // A full list (GH_BATCH entries): an absent branch is decided only when the list reaches
+        // back before the branch's head commit; otherwise the per-branch call answers.
+        let full = |oldest: &str| {
+            // Newest first, like gh: every entry is at least as new as the last.
+            let mut v: Vec<Value> = (0..GH_BATCH - 1).map(|i| pr(&format!("b{i}"), "x", "2999-06-01T00:00:00Z")).collect();
+            v.push(pr("oldest", "x", oldest));
+            Value::from(v).to_string()
+        };
+        let reaches_back = |_: &Path| -> std::result::Result<String, String> { Ok(full("2000-01-01T00:00:00Z")) };
+        let prs = MergedPrs::new(&reaches_back, &one);
+        assert_eq!(parse(prs.lookup(&main, "feat/listed").unwrap()), json!([]));
+        assert_eq!(one_calls.get(), 0);
+        let too_recent = |_: &Path| -> std::result::Result<String, String> { Ok(full("2999-01-01T00:00:00Z")) };
+        let prs = MergedPrs::new(&too_recent, &one);
+        assert_eq!(parse(prs.lookup(&main, "feat/listed").unwrap())[0]["headRefOid"], "from-one");
+        assert_eq!(one_calls.get(), 1, "an undecided branch falls back");
+        // A failed list falls back for every branch, and is not retried within the evaluation.
+        let failed_calls = std::cell::Cell::new(0);
+        let failing = |_: &Path| -> std::result::Result<String, String> { failed_calls.set(failed_calls.get() + 1); Err("gh down".into()) };
+        let prs = MergedPrs::new(&failing, &one);
+        prs.lookup(&main, "a").unwrap();
+        prs.lookup(&main, "b").unwrap();
+        assert_eq!((failed_calls.get(), one_calls.get()), (1, 3));
+    }
+
+    /// Where evaluation time goes on real worktrees (read-only: no fetch, no config writes):
+    /// `SETU_EVAL_BENCH=/path/to/repo.git SETU_EVAL_N=40 cargo test -p setu bench_eval -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_eval() {
+        use std::time::{Duration, Instant};
+        let Some(repo) = std::env::var_os("SETU_EVAL_BENCH").map(PathBuf::from) else { return };
+        let n: usize = std::env::var("SETU_EVAL_N").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let list = git(&repo, &["worktree", "list", "--porcelain"], GIT_QUICK).unwrap().text();
+        // The newest worktrees (by HEAD commit time): the ones a real sweep asks GitHub about.
+        let mut wts: Vec<(i64, PathBuf)> = list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).filter(|p| p.is_dir() && p.join(".git").is_file())
+            .map(|p| (git(&p, &["log", "-1", "--format=%ct"], GIT_QUICK).ok().and_then(|o| o.text().trim().parse().ok()).unwrap_or(0), p)).collect();
+        wts.sort_by(|a, b| b.0.cmp(&a.0));
+        let wts: Vec<PathBuf> = wts.into_iter().take(n).map(|(_, p)| p).collect();
+        let main = wts.first().cloned().unwrap();
+        let mut t = [Duration::ZERO; 6];
+        let names = ["status -uall", "unpushed log", "procs (cwd scan)", "offline merge proofs", "gh pr list", "total"];
+        let all = Instant::now();
+        for wt in &wts {
+            let s = Instant::now();
+            let _ = git(wt, &["status", "--porcelain", "--untracked-files=all"], Duration::from_secs(120));
+            t[0] += s.elapsed();
+            let s = Instant::now();
+            let _ = git(wt, &["log", "--format=%h %s", "--max-count=200", "HEAD", "--not", "--remotes", "--"], GIT_QUICK);
+            t[1] += s.elapsed();
+            let s = Instant::now();
+            let _ = crate::procinfo::checked_pids_with_cwd_under(wt);
+            t[2] += s.elapsed();
+            let head = git(wt, &["rev-parse", "HEAD"], GIT_QUICK).map(|o| o.text().trim().to_string()).unwrap_or_default();
+            let s = Instant::now();
+            let _ = merged_offline(wt, &head, "origin/staging");
+            t[3] += s.elapsed();
+            if let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) {
+                let s = Instant::now();
+                let _ = real_gh(&main, b.text().trim());
+                t[4] += s.elapsed();
+            }
+        }
+        t[5] = all.elapsed();
+        // The batched lookup must decide exactly like the per-branch call, branch by branch.
+        let prs = MergedPrs::new(&real_gh_merged, &real_gh);
+        let s = Instant::now();
+        let (mut agree, mut merged) = (0, 0);
+        for wt in &wts {
+            let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) else { continue };
+            let b = b.text().trim().to_string();
+            let head = git(wt, &["rev-parse", "HEAD"], GIT_QUICK).map(|o| o.text().trim().to_string()).unwrap_or_default();
+            let owner = origin_owner(&repo);
+            let batched = prs.lookup(&main, &b).map(|o| gh_says_merged(&o, &head, "staging", owner.as_deref()));
+            let single = real_gh(&main, &b).map(|o| gh_says_merged(&o, &head, "staging", owner.as_deref()));
+            assert_eq!(batched, single, "{b}");
+            agree += 1;
+            merged += usize::from(batched == Ok(true));
+        }
+        eprintln!("batched lookup (incl. the per-branch reference calls): {:.1} s; {agree} branches agree, {merged} merged", s.elapsed().as_secs_f64());
+        let prs = MergedPrs::new(&real_gh_merged, &real_gh);
+        let s = Instant::now();
+        for wt in &wts {
+            if let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) {
+                let _ = prs.lookup(&main, b.text().trim());
+            }
+        }
+        eprintln!("{:>22}: {:>8.1} ms per worktree, {:>7.1} s for {}", "gh batched", s.elapsed().as_secs_f64() * 1000.0 / wts.len() as f64, s.elapsed().as_secs_f64(), wts.len());
+        for (name, d) in names.iter().zip(t) {
+            eprintln!("{name:>22}: {:>8.1} ms per worktree, {:>7.1} s for {}", d.as_secs_f64() * 1000.0 / wts.len() as f64, d.as_secs_f64(), wts.len());
+        }
     }
 
     #[test]
