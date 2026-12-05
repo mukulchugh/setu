@@ -57,8 +57,8 @@ pub fn candidates(cfg: &ProjectConfig, wt: &WorktreeInfo, policy: Policy, now: u
     let live_reason = liveness(wt);
     let mut out = Vec::new();
     for item in &cfg.disk_items {
-        for pattern in &item.paths {
-            for path in presets::expand_paths(&wt.worktree, pattern) {
+        {
+            for path in presets::item_paths(&wt.worktree, item) {
                 let size = (policy.measure && (item.kind != DiskKind::Deps || policy.measure_deps))
                     .then(|| disk_measure::measure(&path));
                 let verdict = match &live_reason {
@@ -185,7 +185,7 @@ pub fn clean_one(cfg: &ProjectConfig, wt: &WorktreeInfo, path: &Path, policy: Po
     let item = cfg
         .disk_items
         .iter()
-        .find(|i| i.paths.iter().any(|p| presets::expand_paths(&wt.worktree, p).iter().any(|x| x == path)))
+        .find(|i| presets::item_paths(&wt.worktree, i).iter().any(|x| x == path))
         .ok_or_else(|| anyhow::anyhow!("{} is not a declared item", path.display()))?;
     if let Err(r) = judge(item, wt, path, policy, now_secs()) {
         bail!("{}: {r}", path.display());
@@ -417,6 +417,8 @@ mod tests {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 clean_after: after,
                 install: None,
+                next_to: vec![],
+                contains: vec![],
             }],
             stores: vec![],
             worktree: Default::default(),

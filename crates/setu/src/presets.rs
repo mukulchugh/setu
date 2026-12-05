@@ -51,6 +51,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("node-npm", include_str!("../presets/node-npm.toml")),
     ("next", include_str!("../presets/next.toml")),
     ("vite", include_str!("../presets/vite.toml")),
+    ("js-build", include_str!("../presets/js-build.toml")),
     ("python-uv", include_str!("../presets/python-uv.toml")),
     ("rust-cargo", include_str!("../presets/rust-cargo.toml")),
     ("go", include_str!("../presets/go.toml")),
@@ -145,6 +146,37 @@ pub fn expand_paths(root: &Path, pattern: &str) -> Vec<PathBuf> {
     cur.sort();
     cur.dedup();
     cur
+}
+
+/// Every existing path of a disk item under `root` that its markers allow, sorted. This is the
+/// one place item paths are expanded, so the disk report, disk clean and `rm` (which skips
+/// archiving declared paths) always agree on what an item covers.
+pub fn item_paths(root: &Path, item: &DiskItem) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = item
+        .paths
+        .iter()
+        .flat_map(|p| expand_paths(root, p))
+        .filter(|p| marked(p.parent(), &item.next_to) && marked(Some(p.as_path()), &item.contains))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Does `dir` hold an entry named like one of `markers` (empty: no requirement)? Never follows
+/// a symlinked `dir`; the marker itself may be any kind of entry.
+fn marked(dir: Option<&Path>, markers: &[String]) -> bool {
+    if markers.is_empty() {
+        return true;
+    }
+    let Some(dir) = dir.filter(|d| is_real_dir(d)) else { return false };
+    markers.iter().any(|m| {
+        if m.contains('*') {
+            std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| seg_match(m, n))))
+        } else {
+            std::fs::symlink_metadata(dir.join(m)).is_ok()
+        }
+    })
 }
 
 fn is_real_dir(p: &Path) -> bool {
@@ -246,6 +278,8 @@ mod tests {
             paths: paths.iter().map(|s| s.to_string()).collect(),
             clean_after: Some(Duration::from_secs(60)),
             install: None,
+            next_to: vec![],
+            contains: vec![],
         };
         RawItem { item, disabled }
     }
@@ -256,6 +290,85 @@ mod tests {
         let next = all().iter().find(|p| p.name == "next").unwrap();
         assert_eq!(next.items.len(), 3);
         assert_eq!(next.items[2].item.clean_after, Some(Duration::from_secs(7 * 86400)));
+    }
+
+    #[test]
+    fn markers_decide_which_matches_an_item_covers() {
+        let root = tmp("markers");
+        // A JS package with build output, a dist with no package.json beside it, a tracked-looking
+        // docs/dist, a cache that carries its tag, and one that does not.
+        touch(&root, "apps/web/package.json");
+        touch(&root, "apps/web/dist/main.js");
+        touch(&root, "tools/dist/notes.txt");
+        touch(&root, "packages/ui/package.json");
+        touch(&root, "packages/ui/build/index.js");
+        touch(&root, "apps/web/.cache/CACHEDIR.TAG");
+        touch(&root, "apps/other/.cache/data");
+        touch(&root, "apps/next/next.config.mjs");
+        touch(&root, "apps/next/out/index.html");
+        let mut dist = item("dist", &["*/*/dist", "*/dist"], false).item;
+        dist.next_to = vec!["package.json".into()];
+        assert_eq!(item_paths(&root, &dist), vec![root.join("apps/web/dist")], "tools/dist has no package.json beside it");
+        let mut build = item("build", &["*/*/build"], false).item;
+        build.next_to = vec!["nope.json".into(), "package.json".into()];
+        assert_eq!(item_paths(&root, &build), vec![root.join("packages/ui/build")], "any one marker is enough");
+        let mut cache = item("cache", &["*/*/.cache"], false).item;
+        cache.contains = vec!["CACHEDIR.TAG".into()];
+        assert_eq!(item_paths(&root, &cache), vec![root.join("apps/web/.cache")]);
+        let mut out = item("out", &["*/*/out"], false).item;
+        out.next_to = vec!["next.config.*".into()];
+        assert_eq!(item_paths(&root, &out), vec![root.join("apps/next/out")], "a marker may use *");
+        // Without markers an item covers every match, as before.
+        let plain = item("dist", &["*/*/dist", "*/dist"], false).item;
+        assert_eq!(item_paths(&root, &plain), vec![root.join("apps/web/dist"), root.join("tools/dist")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Read-only: what the js-build items match in real worktrees and whether each passes the
+    /// clean checks. `SETU_PRESET_SCAN=/repo.git SETU_PRESET_N=60 cargo test -p setu preset_scan -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn preset_scan() {
+        let Some(repo) = std::env::var_os("SETU_PRESET_SCAN").map(PathBuf::from) else { return };
+        let n: usize = std::env::var("SETU_PRESET_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(["worktree", "list", "--porcelain"]).output().unwrap();
+        let wts: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).filter(|p| p.join(".git").is_file()).take(n).collect();
+        let p = all().iter().find(|p| p.name == "js-build").unwrap();
+        let mut counts: std::collections::BTreeMap<String, (usize, usize, u64)> = Default::default();
+        let mut refused: std::collections::BTreeMap<String, usize> = Default::default();
+        for wt in &wts {
+            for i in &p.items {
+                for path in item_paths(wt, &i.item) {
+                    let e = counts.entry(i.item.name.clone()).or_default();
+                    e.0 += 1;
+                    match crate::disk::check_safe(wt, &path) {
+                        Ok(()) => {
+                            e.1 += 1;
+                            e.2 += crate::disk_measure::measure(&path).private;
+                        }
+                        Err(r) => *refused.entry(format!("{}: {}", i.item.name, r.split(':').next_back().unwrap_or(&r).trim())).or_default() += 1,
+                    }
+                }
+            }
+        }
+        eprintln!("{} worktrees", wts.len());
+        for (name, (m, ok, private)) in counts {
+            eprintln!("{name:>12}: {m} matched, {ok} pass the clean checks, {:.1} MB private in those", private as f64 / 1e6);
+        }
+        for (r, c) in refused {
+            eprintln!("  refused {c}x: {r}");
+        }
+    }
+
+    #[test]
+    fn js_build_preset_detects_on_package_json_and_requires_its_markers() {
+        let p = all().iter().find(|p| p.name == "js-build").unwrap();
+        assert_eq!(p.any_of, vec!["package.json".to_string()]);
+        for i in &p.items {
+            assert!(!i.item.next_to.is_empty(), "{} must carry a marker", i.item.name);
+            assert!(i.item.clean_after.is_some());
+            assert!(i.item.kind != DiskKind::Deps);
+        }
     }
 
     #[test]

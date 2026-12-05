@@ -96,6 +96,14 @@ pub struct DiskItem {
     /// Deps items only: how to bring the item back when its path is missing.
     #[serde(default)]
     pub install: Option<Install>,
+    /// A matched path counts only when one of these names exists beside it, in the same
+    /// directory (`dist` next to `package.json`). `*` matches within the name. Empty: no check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_to: Vec<String>,
+    /// A matched path counts only when one of these names exists inside it (a cache's
+    /// `CACHEDIR.TAG`). `*` matches within the name. Empty: no check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contains: Vec<String>,
 }
 
 /// A frozen install command for a deps item.

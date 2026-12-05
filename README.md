@@ -148,6 +148,8 @@ run  = "bun install --frozen-lockfile"
 name = "build-cache"
 paths = [".cache"]
 clean_after = "7d"
+next_to = ["package.json"]                # optional: only a path with one of these beside it counts
+contains = ["CACHEDIR.TAG"]               # optional: only a path holding one of these counts
 ```
 
 **Templates**, usable in `[env]` values, proc `run` lines and `cwd`:
@@ -314,7 +316,9 @@ setu disk clean           # preview what can go
 setu disk clean --apply   # delete it, and report the space actually freed
 ```
 
-Only declared, rebuildable items are ever deleted: build output and caches from the stack presets or your `[[disk.item]]`, in stopped worktrees past their `clean_after`. Tracked files, dependencies and anything behind a symlink are never touched.
+Only declared, rebuildable items are ever deleted: build output and caches from the stack presets or your `[[disk.item]]`, in stopped worktrees past their `clean_after`. Tracked files, dependencies and anything behind a symlink are never touched. An item with `next_to` or `contains` covers only the paths whose marker is there, so a JavaScript project's `dist`, `build`, `.turbo` and `.nx` (the `js-build` preset) are cleaned only beside the `package.json` or `nx.json` that builds them, and only when git ignores them. `setu rm` uses the same rule: a path an item covers is not archived, anything else ignored is.
+
+Shared stores such as Bun's install cache are watched, never cleaned. `setu disk` shows each store's size and, beside it, how much of it is not shared with any worktree: what deleting it would free now.
 
 ## Setu.app
 

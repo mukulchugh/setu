@@ -991,7 +991,7 @@ mod tests {
     fn run(f: &Fx, items: &[Item], p: &Policy, st: &mut AutoState, now: u64, day: &str, gh: &dyn Fn(&Path, &str) -> std::result::Result<String, String>, dry: bool) -> (Vec<Decision>, Vec<(String, String)>) {
         let log = RefCell::new(Vec::new());
         let audit = |op: &str, run: &str, _x: Value| log.borrow_mut().push((op.to_string(), run.to_string()));
-        let declared: Vec<String> = f.cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let declared = f.cfg.disk_items.clone();
         let proof = |wt: &Path, fetched: bool, head: Option<&str>| rm_proof(&f.cfg, wt, fetched, head, gh);
         let remove = |it: &Item| -> Result<()> {
             worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: Some(&proof) }).map(|_| ())
@@ -1951,7 +1951,7 @@ mod tests {
         let (dec, _) = run(&f, std::slice::from_ref(&it), &policy(), &mut st, T0, "d", &none, false);
         assert!(st.candidates.is_empty() && dec[0].reason.contains("[unpushed]"), "{dec:?}");
         // the rm path with no proof refuses too
-        let declared: Vec<String> = vec![];
+        let declared: Vec<crate::model::DiskItem> = vec![];
         let r = worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: None });
         assert!(r.is_err() && o.path.is_dir());
     }
@@ -1978,7 +1978,7 @@ mod tests {
     fn approve(f: &Fx, items: &[Item], p: &Policy, now: u64, plan: Option<&Plan>) -> (Option<Plan>, Vec<Decision>, Vec<(String, String)>) {
         let log = RefCell::new(Vec::new());
         let audit = |op: &str, run: &str, _x: Value| log.borrow_mut().push((op.to_string(), run.to_string()));
-        let declared: Vec<String> = f.cfg.disk_items.iter().flat_map(|i| i.paths.clone()).collect();
+        let declared = f.cfg.disk_items.clone();
         let proof = |wt: &Path, fetched: bool, head: Option<&str>| rm_proof(&f.cfg, wt, fetched, head, &no_gh);
         let remove = |it: &Item| -> Result<()> {
             worktree::rm(&RmCtx { project: "app", run: &it.run, worktree: &it.worktree, repo: &f.repo, declared: &declared, archive_root: &f.archives, db: &f.ops, force: false, host: &NoopHost, archive_cap: None, merge_proof: Some(&proof) }).map(|_| ())
