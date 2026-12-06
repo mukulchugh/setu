@@ -416,14 +416,29 @@ mod tests {
 
     #[test]
     fn the_source_names_no_third_party_tool() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Every .rs file under src/, including module directories (daemon/, worktree/).
+        let mut files = Vec::new();
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
+            }
+        }
         let mut seen = 0;
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            let text = std::fs::read_to_string(e.path()).unwrap();
-            // Tests may use any fixture; only the code above the test module counts.
+        for path in files {
+            // A module's tests.rs is all tests; elsewhere only the code above the test module counts.
+            if path.file_name().is_some_and(|n| n == "tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
             let code = text.split("#[cfg(test)]").next().unwrap().to_lowercase();
             for word in ["trigger", "inngest", "convex", "workos"] {
-                assert!(!code.contains(word), "{} names {word}: move it into a recipe", e.path().display());
+                assert!(!code.contains(word), "{} names {word}: move it into a recipe", path.display());
             }
             seen += 1;
         }

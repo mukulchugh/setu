@@ -1,6 +1,6 @@
 # Setu: notes for agents working in this repo
 
-- **Rust daemon and CLI:** `crates/setu` (one crate, binary `setu`).
+- **Rust daemon and CLI:** `crates/setu` (one crate, binary `setu`). `src/daemon.rs` holds the daemon's state, registration, routing and `run()`; its commands live in `src/daemon/` (lifecycle, env, logs, disk, worktrees, auto-removal, run specs) as further `impl Daemon` blocks, tests in `daemon/tests.rs`. `src/worktree.rs` re-exports `src/worktree/` (exec, names and trash, create, guards, archive, rm, restore), so callers keep using `worktree::…`.
 - **macOS app:** `apps/setu-swift` (SwiftUI, a thin client over the daemon socket).
 - **Design and evidence:** `docs/slices/`.
 - **Old JS Setu:** tagged `v1-final`.

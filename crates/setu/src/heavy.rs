@@ -564,6 +564,16 @@ pub fn mem_main(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// True once `ok` holds, polling for up to 2 s. A released slot's flock lives on the open
+    /// file description, so a test in another thread that forks before its child execs briefly
+    /// holds it too (O_CLOEXEC acts at exec); checks right after a drop wait for that.
+    fn soon(mut ok: impl FnMut() -> bool) -> bool {
+        (0..100).any(|_| ok() || {
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        })
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("setu-heavy-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -598,7 +608,7 @@ mod tests {
         assert_eq!(try_admit(&dir, &cfg, &CALM).unwrap().err().as_deref(), Some("all heavy slots are busy (2)"));
         // A finished job frees its slot.
         drop(a);
-        assert!(try_admit(&dir, &cfg, &CALM).unwrap().is_ok());
+        assert!(soon(|| try_admit(&dir, &cfg, &CALM).unwrap().is_ok()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -611,11 +621,7 @@ mod tests {
         assert_eq!(hs.len(), 1);
         assert_eq!((hs[0].slot, hs[0].pid, hs[0].cwd.as_str(), hs[0].cmd.as_str()), (1, Some(std::process::id() as i32), "/w/x", "bun test"));
         drop(s);
-        // flock belongs to the open file description: a test in another thread that forks
-        // between our open and its own exec briefly holds it too (O_CLOEXEC acts at exec), so
-        // allow the release a moment under a loaded parallel run.
-        let released = (0..100).any(|_| holders(&dir, 2).unwrap().is_empty() || { std::thread::sleep(Duration::from_millis(20)); false });
-        assert!(released, "the slot was not released");
+        assert!(soon(|| holders(&dir, 2).unwrap().is_empty()), "the slot was not released");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -632,7 +638,7 @@ mod tests {
         assert_eq!(low.index, 0);
         assert!(try_admit(&dir, &cfg, &CALM).unwrap().is_err());
         drop((low, high));
-        assert!(holders(&dir, 1).unwrap().is_empty());
+        assert!(soon(|| holders(&dir, 1).unwrap().is_empty()));
         assert!(try_admit(&dir, &cfg, &MemState::default()).unwrap().is_ok(), "one lone job still starts");
         let _ = std::fs::remove_dir_all(dir);
     }
