@@ -37,7 +37,7 @@ Append-only log of limits found in real use. Each entry: what happened, the caus
 
 **Fix tracked in:** not yet planned; slice 12 approved removal (C) must key removal state to the worktree instance, not only the run name.
 
-**Status on 2026-12-05:** confirmed in code. `worktree::rm` returns `already` for any finished record of the run key, and only `restore` deletes that record. Under hourly auto-removal it is worse: the sweep would log the recreated worktree as removed and count it against the daily cap while removing nothing. Fix proposed in #55 (0.1.16, unreleased): a finished record whose path holds a live checkout again is treated as a new removal, with the full guards; a refusal leaves the old record untouched.
+**Status on 2026-12-05:** confirmed in code. `worktree::rm` returns `already` for any finished record of the run key, and only `restore` deletes that record. Under hourly auto-removal it is worse: the sweep would log the recreated worktree as removed and count it against the daily cap while removing nothing. Fixed in 0.1.16 (#55): a finished record whose path holds a live checkout again is treated as a new removal, with the full guards; a refusal leaves the old record untouched.
 
 ## 2026-11-18: "merged" by ancestry removes brand-new worktrees
 
@@ -62,4 +62,4 @@ Append-only log of limits found in real use. Each entry: what happened, the caus
 
 **Cause in Setu, second part:** a candidate kept because the cap was reached was not audited (and quiet skips never are), so `setu history` gave no reason why it stayed.
 
-**Fix proposed in:** #55 (0.1.16, unreleased). Past-grace candidates are removed oldest `candidate_since` first, run name only breaking ties. A cap-held candidate is audited once as `autoremove-skipped` with the reason, and a dry run counts its own would-removes against the cap. The cap itself is configuration: on this machine it was raised to 300 on 5 Dec.
+**Fixed in 0.1.16** (#54, which took over #55's ordering). Sweeps still visit runs in name order, but a saved cursor makes each sweep start after the last run the previous one visited, so the cap no longer always lands on the same early names. Reaching the cap is audited once a day as `autoremove-capped`, with the count of candidates past grace, and a dry run counts its own would-removes against the cap. The cap itself is configuration: on this machine it was raised to 300 on 5 Dec.
