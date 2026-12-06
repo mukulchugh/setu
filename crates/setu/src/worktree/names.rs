@@ -139,22 +139,35 @@ pub(super) const TRASH_DELETERS: usize = 4;
 
 /// Ask the single background sweeper to empty a project's trash. One sweeper for the whole
 /// process, so sweeps never overlap; each deletes up to `TRASH_DELETERS` trees at once.
+/// If the sweeper thread cannot be started, the trash stays put and the next request tries again.
 pub fn request_sweep(repo: &Path) {
-    use std::sync::{mpsc, Mutex, OnceLock};
-    static SWEEPER: OnceLock<Mutex<mpsc::Sender<PathBuf>>> = OnceLock::new();
-    let tx = SWEEPER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<PathBuf>();
-        std::thread::Builder::new()
-            .name("setu-trash".into())
-            .spawn(move || {
-                for repo in rx {
-                    sweep_trash(&repo);
-                }
-            })
-            .expect("spawn the trash sweeper");
-        Mutex::new(tx)
+    use std::sync::{mpsc, Mutex};
+    static SWEEPER: Mutex<Option<mpsc::Sender<PathBuf>>> = Mutex::new(None);
+    let mut slot = SWEEPER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut repo = repo.to_path_buf();
+    if let Some(tx) = slot.as_ref() {
+        match tx.send(repo) {
+            Ok(()) => return,
+            // The sweeper is gone; start a new one below.
+            Err(mpsc::SendError(r)) => repo = r,
+        }
+    }
+    let (tx, rx) = mpsc::channel::<PathBuf>();
+    let spawned = std::thread::Builder::new().name("setu-trash".into()).spawn(move || {
+        for repo in rx {
+            sweep_trash(&repo);
+        }
     });
-    let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(repo.to_path_buf());
+    match spawned {
+        Ok(_) => {
+            let _ = tx.send(repo);
+            *slot = Some(tx);
+        }
+        Err(e) => {
+            *slot = None;
+            eprintln!("setu: could not start the trash sweeper ({e}); the trash of {} waits for the next sweep", repo.display());
+        }
+    }
 }
 
 /// Base for `new`: explicit `from`, else `[worktree] base`, else origin/staging if it exists,

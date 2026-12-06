@@ -421,7 +421,7 @@ pub fn plan(v1: &V1, registered: &Registered, port_is_free: &dyn Fn(u16) -> bool
                 plan.notes.push(format!("{v1name}: not a valid project name, skipped"));
                 continue;
             }
-            if v1.projects.iter().any(|o| *o == mapped) {
+            if v1.projects.contains(&mapped) {
                 plan.notes.push(format!("{v1name}: would be imported as {mapped}, which is also a v1 project, skipped"));
                 continue;
             }

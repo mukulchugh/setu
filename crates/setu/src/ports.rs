@@ -1,5 +1,4 @@
 //! Port leasing.
-#![allow(dead_code)]
 
 use crate::model::PORT_RANGE;
 use crate::naming::fnv1a;

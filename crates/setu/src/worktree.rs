@@ -3,7 +3,6 @@
 //! blocking pool; git always has a timeout, and an unknown git outcome is never turned into a
 //! known one (V1-REVIEW invariants 7-19). The daemon owns state, stops and port leases and
 //! plugs into `rm` through `RmHost`, so the state machine is testable without a daemon.
-#![allow(dead_code)]
 
 use crate::db::Db;
 use crate::disk;

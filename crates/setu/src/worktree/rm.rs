@@ -99,11 +99,6 @@ pub(super) fn all_ops(db: &Db) -> Vec<OpRecord> {
     .unwrap_or_default()
 }
 
-/// Every unfinished removal, for `doctor` and the app.
-pub fn pending_ops(db: &Db) -> Vec<OpRecord> {
-    all_ops(db).into_iter().filter(|r| r.step != Step::Done).collect()
-}
-
 /// What the daemon (or a test) provides to `rm`.
 pub trait RmHost {
     /// Stop the run's processes; must be idempotent.
@@ -524,6 +519,6 @@ pub fn removed_list(db: &Db) -> Vec<serde_json::Value> {
             }),
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     rows.into_iter().map(|(_, v)| v).collect()
 }

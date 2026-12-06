@@ -1,5 +1,4 @@
 //! Run naming, hosts and worktree discovery.
-#![allow(dead_code)]
 
 use crate::model::ProjectConfig;
 use anyhow::{bail, Context, Result};
@@ -110,7 +109,7 @@ pub fn find_worktree<'a>(cfgs: &'a [ProjectConfig], path: &Path) -> Result<Optio
             let Ok(canon) = wt.canonicalize() else { continue };
             if path.starts_with(&canon) {
                 let depth = canon.components().count();
-                if best.as_ref().map_or(true, |b| depth > b.2) {
+                if best.as_ref().is_none_or(|b| depth > b.2) {
                     best = Some((cfg, canon, depth));
                 }
             }

@@ -12,7 +12,6 @@
 //! running install stops the prune. `apply` re-proves every condition right before each
 //! deletion, removes the index symlink before the directory it points at, and never follows a
 //! symlink.
-#![allow(dead_code)]
 
 use serde::Serialize;
 use std::collections::BTreeSet;

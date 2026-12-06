@@ -99,6 +99,7 @@ pub fn write_archive(wt: &Path, rels: &[PathBuf], dest: &Path) -> Result<()> {
 }
 
 /// Newest archive for a run (names sort by timestamp).
+#[cfg(test)] // only tests use it
 pub fn latest_archive(root: &Path, project: &str, run: &str) -> Option<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(root.join(project).join(run))
         .ok()?

@@ -316,7 +316,6 @@ impl Db {
             backup(&c, path, version).with_context(|| format!("backing up {} before migrating it", path.display()))?;
         }
         migrate(&c, MIGRATIONS).with_context(|| format!("migrating {}", path.display()))?;
-        drop(c);
         let md = std::fs::metadata(path)?;
         Ok(Db { conn: Mutex::new(conn), _db: db, path: path.to_path_buf(), ident: (md.dev(), md.ino()) })
     }

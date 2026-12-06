@@ -1,5 +1,4 @@
 //! Project config loading, env layers, template rendering and run resolution.
-#![allow(dead_code)]
 
 use crate::model::{DiskItem, DiskKind, DiskStore, Install, ProcSpec, ProjectConfig, ResolvedProc, RunId, RunSpec, SetupStep, WorktreeCfg};
 use crate::presets::{self, RawItem};
@@ -514,10 +513,12 @@ pub fn validate_custom_host(raw: &str) -> Result<String> {
     Ok(host)
 }
 
+#[cfg(test)] // only tests use it
 pub fn global_env_path() -> PathBuf {
     paths::env_dir().join("global.toml")
 }
 
+#[cfg(test)] // only tests use it
 pub fn worktree_env_path(id: &RunId) -> PathBuf {
     paths::env_dir().join(&id.project).join(format!("{}.toml", id.run))
 }

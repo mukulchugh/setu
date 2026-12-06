@@ -1,13 +1,12 @@
 //! In-flight request tracking per run, used for idle-stop decisions.
 //! Design follows jdx/pitchfork's proxy activity tracker (MIT), keyed by `RunId`.
-#![allow(dead_code)]
 
 use crate::model::RunId;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -23,6 +22,7 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+#[cfg(test)] // only tests use it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
     pub in_flight: usize,
@@ -41,6 +41,12 @@ impl ActivityTracker {
         })
     }
 
+    /// The map holds only counters and timestamps, so a panic elsewhere cannot leave it half
+    /// updated: take it back from a poisoned lock instead of panicking again.
+    fn map(&self) -> MutexGuard<'_, HashMap<RunId, Entry>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn entry<'a>(map: &'a mut HashMap<RunId, Entry>, run: &RunId) -> &'a mut Entry {
         map.entry(run.clone()).or_insert_with(|| Entry {
             in_flight: 0,
@@ -52,7 +58,7 @@ impl ActivityTracker {
 
     /// Start tracking one unit of traffic. `None` while the run is being idle-stopped.
     pub fn begin(self: &Arc<Self>, run: &RunId) -> Option<ActivityGuard> {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.map();
         let e = Self::entry(&mut map, run);
         if e.idle_stopping {
             return None;
@@ -68,12 +74,13 @@ impl ActivityTracker {
 
     /// Mark activity without a guard (e.g. when a run starts).
     pub fn touch(&self, run: &RunId) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.map();
         Self::entry(&mut map, run).last_activity = Instant::now();
     }
 
+    #[cfg(test)] // only tests use it
     pub fn snapshot(&self, run: &RunId) -> Snapshot {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.map();
         let e = Self::entry(&mut map, run);
         Snapshot {
             in_flight: e.in_flight,
@@ -84,7 +91,7 @@ impl ActivityTracker {
 
     /// Atomically decide to idle-stop: false if already stopping, busy, or idle < grace.
     pub fn claim_idle_stop(&self, run: &RunId, grace: Duration) -> bool {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.map();
         let e = Self::entry(&mut map, run);
         if e.idle_stopping || e.in_flight > 0 || e.last_activity.elapsed() < grace {
             return false;
@@ -94,7 +101,7 @@ impl ActivityTracker {
     }
 
     pub fn release_idle_stop(&self, run: &RunId) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.map();
         let e = Self::entry(&mut map, run);
         e.idle_stopping = false;
         e.last_activity = Instant::now();
@@ -102,11 +109,11 @@ impl ActivityTracker {
 
     /// Unix seconds of the last proxied request, or None if there has been none since tracking began.
     pub fn last_request_unix(&self, run: &RunId) -> Option<u64> {
-        self.inner.lock().unwrap().get(run).and_then(|e| e.last_request)
+        self.map().get(run).and_then(|e| e.last_request)
     }
 
     pub fn forget(&self, run: &RunId) {
-        self.inner.lock().unwrap().remove(run);
+        self.map().remove(run);
     }
 }
 
@@ -117,7 +124,7 @@ pub struct ActivityGuard {
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        let mut map = self.tracker.inner.lock().unwrap();
+        let mut map = self.tracker.map();
         if let Some(e) = map.get_mut(&self.run) {
             e.in_flight = e.in_flight.saturating_sub(1);
             e.last_activity = Instant::now();

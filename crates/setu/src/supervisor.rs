@@ -1,5 +1,4 @@
 //! Spawns and stops supervised process groups. Children write their logs directly to files.
-#![allow(dead_code)]
 
 use crate::model::{ProcRecord, ResolvedProc, RunId, RunSpec};
 use crate::procinfo;
@@ -341,9 +340,11 @@ async fn stop_external_group(rec: &ProcRecord, worktree: &Path, port: u16, grace
     }
 }
 
+/// A process group to signal: its leader pid, and each member pid with its start time.
+type Target = (i32, Vec<(i32, Option<u64>)>);
+
 pub async fn stop_procs(procs: &[ProcRecord], grace: Duration) -> anyhow::Result<()> {
-    // (group leader pid, collected pids with their start times)
-    let mut targets: Vec<(i32, Vec<(i32, Option<u64>)>)> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
     // Group leaders we may killpg. Ownership of a group is proven only by the leader itself
     // (same pid, same start time) or by the leader being gone while its group lives on: a pid is
     // never reused while a group with that id exists. A leader pid that is alive with a different
@@ -390,7 +391,7 @@ pub async fn stop_procs(procs: &[ProcRecord], grace: Duration) -> anyhow::Result
         return ambiguity();
     }
 
-    let signal_all = |s: i32, targets: &[(i32, Vec<(i32, Option<u64>)>)]| {
+    let signal_all = |s: i32, targets: &[Target]| {
         for (leader, members) in targets {
             // Ownership is re-proven right before each signal, not cached across the grace period.
             let ok = group_ok.contains(leader) && procs.iter().find(|r| r.pid == *leader).is_some_and(group_provably_ours);
@@ -408,7 +409,7 @@ pub async fn stop_procs(procs: &[ProcRecord], grace: Duration) -> anyhow::Result
             }
         }
     };
-    let remaining = |targets: &[(i32, Vec<(i32, Option<u64>)>)]| -> Vec<i32> {
+    let remaining = |targets: &[Target]| -> Vec<i32> {
         let mut out = Vec::new();
         for (leader, members) in targets {
             let group = if group_ok.contains(leader) { procinfo::group_pids(*leader) } else { Vec::new() };
@@ -517,7 +518,8 @@ pub fn log_data_floor(path: &Path) -> u64 {
 }
 
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod tests {
     use super::*;
     use std::path::PathBuf;

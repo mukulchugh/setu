@@ -2,7 +2,6 @@
 //! One row per run in the `claims` table; every read-check-write is one transaction.
 //! A claim is stale when its pid is gone (start time checked, so a recycled pid does not count)
 //! or its heartbeat is older than `TTL`. A stale claim may be taken over by another holder.
-#![allow(dead_code)]
 
 use crate::procinfo;
 use anyhow::{anyhow, bail, Result};
@@ -186,6 +185,7 @@ pub fn claim(db: &Db, run: &str, holder: &str, pid: Option<i32>, now: u64) -> Re
 }
 
 /// Refresh the heartbeat. Only the holder, and only while the claim is not stale.
+#[cfg(test)] // only tests use it
 pub fn heartbeat(db: &Db, run: &str, holder: &str, now: u64) -> Result<Claim> {
     validate_run(run)?;
     db.tx(|tx| {

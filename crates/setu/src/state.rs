@@ -2,7 +2,6 @@
 //! The daemon keeps the authoritative copy in memory and writes whole snapshots in one transaction.
 //! Secrets never reach the database: env values and rendered proc commands are blanked, because
 //! every start rebuilds the spec fresh from config and the env layers anyway.
-#![allow(dead_code)]
 
 use crate::db::{params, Conn, Db};
 use crate::model::{RunRecord, RunSpec, RunStatus};
@@ -136,6 +135,7 @@ pub fn save_tx(tx: &Conn, s: &State) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)] // only tests use it
 pub fn save(db: &Db, s: &State) -> Result<()> {
     db.tx(|tx| save_tx(tx, s))
 }

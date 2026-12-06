@@ -116,6 +116,7 @@ impl Daemon {
     }
 
     /// Parse a dotenv file or text inside the daemon; replies carry names only.
+    #[expect(clippy::too_many_arguments, reason = "one field per API request key; a struct would only repeat them")]
     pub fn env_import(&self, actor: &str, client: Option<&str>, scope: &env::Scope, path: Option<&str>, text: Option<&str>, preview: bool, overwrite: bool) -> Result<Value> {
         let body = match (path, text) {
             (Some(p), _) => std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,

@@ -1,5 +1,4 @@
 //! Ecosystem presets as embedded TOML data: detection, merge with project config, and path expansion.
-#![allow(dead_code)]
 
 use crate::config::{convert_disk, RawDisk};
 use crate::model::{DiskItem, DiskStore};
@@ -65,17 +64,12 @@ fn parse_preset(name: &'static str, text: &str) -> Result<Preset> {
     Ok(Preset { name, priority: f.priority, any_of: f.detect.any_of, none_of: f.detect.none_of, items, stores })
 }
 
+#[expect(clippy::panic, reason = "presets are compiled in; a malformed one is a build bug that `shipped_presets_parse` catches")]
 fn all() -> &'static [Preset] {
     static CELL: OnceLock<Vec<Preset>> = OnceLock::new();
     CELL.get_or_init(|| {
-        // Presets are compiled in; a malformed one is a build bug caught by the `shipped_presets_parse` test.
         SOURCES.iter().map(|(n, t)| parse_preset(n, t).unwrap_or_else(|e| panic!("{e:#}"))).collect()
     })
-}
-
-/// Names of all shipped presets.
-pub fn names() -> Vec<&'static str> {
-    SOURCES.iter().map(|(n, _)| *n).collect()
 }
 
 /// Does `name` match one path segment of `pat`, where `*` matches any run of characters?
@@ -410,7 +404,7 @@ mod tests {
 
         let store = DiskStore { name: "bun-cache".into(), path: "/x".into(), warn_below: None, prune: None };
         let proj = [item("next-dev-cache", &["custom"], false), item("next-build-cache", &[], true), item("extra", &["e"], false)];
-        let (_, items, stores) = resolve(&req, Some(&d), &proj, &[store.clone()]).unwrap();
+        let (_, items, stores) = resolve(&req, Some(&d), &proj, std::slice::from_ref(&store)).unwrap();
         let n: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(n, ["next-dev-cache", "next-dev-output", "node_modules", "extra"]);
         assert_eq!(items[0].paths, ["custom"]);

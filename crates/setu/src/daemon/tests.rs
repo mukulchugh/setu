@@ -1011,6 +1011,7 @@ async fn custom_alias_routes_like_the_main_host_through_the_proxy_and_can_be_rem
     assert!(d.alias_remove("cli", None, &k, "demo.tp.local").await.unwrap_err().to_string().contains("not a custom alias"));
     assert_eq!(d.alias_list(None).unwrap(), json!([]));
     let _ = child.kill();
+    let _ = child.wait();
     // add and remove each wrote an event
     let ev = events_text(&d, &k, "alias-remove").await;
     assert!(ev.contains("alias-add") && ev.contains("alias-remove") && ev.contains("demo.tp.local"), "{ev}");
@@ -1556,7 +1557,7 @@ async fn a_project_with_no_procs_is_never_started_and_reports_no_server() {
     assert_eq!((v["status"].as_str(), v["url"].is_null(), v["note"].as_str()), (Some("no-server"), true, Some(NO_SERVER_MSG)));
     assert_eq!(d.describe(&k).unwrap()["status"], "no-server");
     // The proxy hears NoServer and an on-demand start is refused too.
-    assert!(matches!(d.lookup(&format!("r.tp.local")), Lookup::NoServer { .. }));
+    assert!(matches!(d.lookup("r.tp.local"), Lookup::NoServer { .. }));
     assert_eq!(d.request_start(&RunId { project: "tp".into(), run: "r".into() }).unwrap_err(), NO_SERVER_MSG);
     // The worktree stays adopted: it can be claimed and released, and is still a run.
     d.claim("t", None, &k, "agent", None).unwrap();
