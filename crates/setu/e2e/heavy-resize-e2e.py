@@ -26,6 +26,8 @@ def until(predicate, seconds=8):
 with tempfile.TemporaryDirectory(prefix="setu-resize-") as tmp:
     root = Path(tmp)
     env = dict(os.environ, HOME=str(root / "user"), SETU_HOME=str(root / "home"), SETU_TEST_PRESSURE="1")
+    # Start outside any heavy job, even when run from inside one (an older Setu's marker names no slots directory).
+    env.pop("SETU_HEAVY", None)
     config = root / "home/config/config.toml"
     config.parent.mkdir(parents=True)
 

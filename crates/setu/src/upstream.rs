@@ -101,8 +101,21 @@ mod tests {
         let (_, fam) = connect(&run, port, Duration::from_millis(250)).await.unwrap();
         assert_eq!((fam, remembered(&run, port)), (Family::V4, Some(Family::V4)));
         drop(v4);
+        // Keep the port bound but not listening on both families: connecting is still refused,
+        // and a parallel test cannot pick the freed port and answer.
+        let _held = [hold(("127.0.0.1", port)), hold(("::1", port))];
         assert!(connect(&run, port, Duration::from_millis(250)).await.is_none());
         assert_eq!(remembered(&run, port), None, "a double refusal forgets");
+    }
+
+    /// A socket bound to `addr` that never listens, so connections to it are refused.
+    fn hold(addr: (&str, u16)) -> socket2::Socket {
+        use socket2::{Domain, Socket, Type};
+        let addr: std::net::SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(&addr).unwrap().next().unwrap();
+        let s = Socket::new(Domain::for_address(addr), Type::STREAM, None).unwrap();
+        s.set_reuse_address(true).unwrap();
+        s.bind(&addr.into()).unwrap_or_else(|e| panic!("holding {addr}: {e}"));
+        s
     }
 
     #[tokio::test(flavor = "current_thread")]
