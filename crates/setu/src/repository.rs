@@ -121,6 +121,8 @@ fn owned_query(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> 
     }
     let mut command = Command::new("git");
     isolate_git_environment(&mut command);
+    #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
+    crate::prio::lower_child(&mut command);
     let child = command.args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args).current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())

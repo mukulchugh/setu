@@ -1220,7 +1220,7 @@ pub async fn run() -> Result<i32> {
     let app_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if !crate::cloud::enabled() {
         let pending = app_pending.clone();
-        tokio::spawn(async move { pending.store(update_app(true).await, std::sync::atomic::Ordering::SeqCst) });
+        crate::prio::spawn(async move { pending.store(update_app(true).await, std::sync::atomic::Ordering::SeqCst) });
     }
     let watch = (!crate::cloud::enabled()).then(crate::selfupdate::Watch::from_env).flatten();
     if let Some(w) = &watch {
@@ -1238,30 +1238,41 @@ pub async fn run() -> Result<i32> {
     let mut tick = tokio::time::interval(SWEEP_EVERY);
     // Hourly: clean regenerable items of stopped, Setu-managed runs past their policy.
     let mut disk_tick = tokio::time::interval(Duration::from_secs(3600));
+    let hourly_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Hourly, and not at startup: opt-in auto-removal of merged or long-idle worktrees.
     let mut ar_tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(3600), Duration::from_secs(3600));
     loop {
         tokio::select! {
             _ = tick.tick() => daemon.sweep().await,
             _ = disk_tick.tick() => {
-                daemon.prune_redaction_history().await;
-                let d = daemon.clone();
-                let adopted = tokio::task::spawn_blocking(move || config::load_all().map(|c| d.adopt_declared(&c))).await;
-                match adopted {
-                    Ok(Ok(v)) if !v.is_empty() => eprintln!("setu: adopted {} worktree(s) under [worktree] adopt/scratch: {}", v.len(), v.join(", ")),
-                    Ok(Err(e)) => eprintln!("setu: adopting declared worktrees failed: {e:#}"),
-                    _ => {}
+                // The daemon's own chore, at background priority (prio.rs). Never awaited here: a
+                // throttled chore must not hold up the sweep. An hour still running skips the next.
+                if hourly_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    continue;
                 }
-                match daemon.disk_clean(true, false).await {
-                    Ok(v) if v["items"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("setu: auto disk clean: {v}"),
-                    Err(e) => eprintln!("setu: auto disk clean failed: {e:#}"),
-                    _ => {}
-                }
+                let busy = hourly_busy.clone();
+                let daemon = daemon.clone();
+                crate::prio::spawn(async move {
+                    daemon.prune_redaction_history().await;
+                    let d = daemon.clone();
+                    let adopted = tokio::task::spawn_blocking(move || config::load_all().map(|c| d.adopt_declared(&c))).await;
+                    match adopted {
+                        Ok(Ok(v)) if !v.is_empty() => eprintln!("setu: adopted {} worktree(s) under [worktree] adopt/scratch: {}", v.len(), v.join(", ")),
+                        Ok(Err(e)) => eprintln!("setu: adopting declared worktrees failed: {e:#}"),
+                        _ => {}
+                    }
+                    match daemon.disk_clean(true, false).await {
+                        Ok(v) if v["items"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("setu: auto disk clean: {v}"),
+                        Err(e) => eprintln!("setu: auto disk clean failed: {e:#}"),
+                        _ => {}
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
             }
             _ = ar_tick.tick() => {
                 if globalcfg::GlobalConfig::load().is_ok_and(|c| c.auto_remove.enabled) {
                     let d = daemon.clone();
-                    tokio::spawn(async move {
+                    crate::prio::spawn(async move {
                         match d.autoremove(false).await {
                             Ok(v) if v["decisions"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("setu: auto-remove: {}", v["decisions"]),
                             Err(e) => eprintln!("setu: auto-remove failed: {e:#}"),
@@ -1271,8 +1282,10 @@ pub async fn run() -> Result<i32> {
                 }
             }
             _ = maint.tick() => {
-                if app_pending.load(std::sync::atomic::Ordering::SeqCst) {
-                    app_pending.store(update_app(false).await, std::sync::atomic::Ordering::SeqCst);
+                if app_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    // A background chore like the others; still pending if it could not finish.
+                    let pending = app_pending.clone();
+                    crate::prio::spawn(async move { pending.store(update_app(false).await, std::sync::atomic::Ordering::SeqCst) });
                 }
                 // Not before 10 minutes of uptime (a restart loop never hammers brew), at most once per
                 // `[update] every` (the last attempt is kept on disk), one at a time.
@@ -1284,7 +1297,7 @@ pub async fn run() -> Result<i32> {
                         crate::selfupdate::record_check(now);
                         upgrading.store(true, std::sync::atomic::Ordering::SeqCst);
                         let flag = upgrading.clone();
-                        tokio::task::spawn_blocking(move || {
+                        crate::prio::spawn_blocking(move || {
                             match crate::selfupdate::upgrade_via(&brew) {
                                 Ok(last) => eprintln!("setu daemon: auto-update checked ({last})"),
                                 Err(e) => eprintln!("setu daemon: auto-update failed: {e:#}"),

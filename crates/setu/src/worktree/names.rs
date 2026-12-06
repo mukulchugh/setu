@@ -122,11 +122,14 @@ pub fn sweep_trash(repo: &Path) -> usize {
     let done = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..TRASH_DELETERS {
-            s.spawn(|| loop {
-                let Some(p) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
-                // std's remove_dir_all never follows symlinks inside the tree.
-                if std::fs::remove_dir_all(&p).is_ok() {
-                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            s.spawn(|| {
+                crate::prio::chore_thread();
+                loop {
+                    let Some(p) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
+                    // std's remove_dir_all never follows symlinks inside the tree.
+                    if std::fs::remove_dir_all(&p).is_ok() {
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             });
         }
@@ -154,6 +157,8 @@ pub fn request_sweep(repo: &Path) {
     }
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let spawned = std::thread::Builder::new().name("setu-trash".into()).spawn(move || {
+        // Emptying the trash is the daemon's own chore: background priority (prio.rs).
+        crate::prio::chore_thread();
         for repo in rx {
             sweep_trash(&repo);
         }

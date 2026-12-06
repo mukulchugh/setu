@@ -1,6 +1,6 @@
 # Setu: notes for agents working in this repo
 
-- **Rust daemon and CLI:** `crates/setu` (one crate, binary `setu`). `src/daemon.rs` holds the daemon's state, registration, routing and `run()`; its commands live in `src/daemon/` (lifecycle, env, logs, disk, worktrees, auto-removal, run specs) as further `impl Daemon` blocks, tests in `daemon/tests.rs`. `src/worktree.rs` re-exports `src/worktree/` (exec, names and trash, create, guards, archive, rm, restore), so callers keep using `worktree::…`.
+- **Rust daemon and CLI:** `crates/setu` (one crate, binary `setu`). `src/daemon.rs` holds the daemon's state, registration, routing and `run()`; its commands live in `src/daemon/` (lifecycle, env, logs, disk, worktrees, auto-removal, run specs) as further `impl Daemon` blocks, tests in `daemon/tests.rs`. `src/worktree.rs` re-exports `src/worktree/` (exec, names and trash, create, guards, archive, rm, restore), so callers keep using `worktree::…`. launchd runs the daemon as `Interactive`; its own chores run at background priority through `src/prio.rs` (`prio::spawn`/`spawn_blocking` for the chore, `prio::follow` for threads it starts, `prio::lower_child` for processes, which do not inherit a thread's priority).
 - **macOS app:** `apps/setu-swift` (SwiftUI, a thin client over the daemon socket).
 - **Design and evidence:** `docs/slices/`.
 - **Old JS Setu:** tagged `v1-final`.

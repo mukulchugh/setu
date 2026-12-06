@@ -19,6 +19,8 @@ pub struct DoctorInputs {
     pub daemon_ping: Option<String>,
     pub cli_version: String,
     pub launch_agent_loaded: bool,
+    /// The installed plist is what `setu setup` writes now (`setup::plist_is_current`); true when there is none.
+    pub launch_agent_current: bool,
     pub gcfg: GlobalConfig,
     pub projects: Vec<ProjectConfig>,
     pub proxy_listening: bool,
@@ -71,7 +73,9 @@ pub fn run(inp: DoctorInputs, sys: &dyn Sys) -> Vec<Check> {
         Some(v) => bad("daemon", format!("version {v} differs from CLI {}", inp.cli_version), format!("launchctl kickstart -k gui/{}/{}", sys.uid(), setup::LABEL)),
     });
 
-    out.push(if inp.launch_agent_loaded {
+    out.push(if inp.launch_agent_loaded && !inp.launch_agent_current {
+        bad("launch agent", format!("{} runs the daemon at background priority (an older plist), which throttles dev servers", setup::LABEL), "setu setup")
+    } else if inp.launch_agent_loaded {
         ok("launch agent", format!("{} loaded", setup::LABEL))
     } else {
         bad("launch agent", format!("{} not loaded", setup::LABEL), "setu setup")
@@ -251,6 +255,7 @@ mod tests {
             daemon_ping: Some("0.1.0".into()),
             cli_version: "0.1.0".into(),
             launch_agent_loaded: true,
+            launch_agent_current: true,
             gcfg: GlobalConfig { path, path_captured_at: Some(now_secs()), ..Default::default() },
             projects,
             proxy_listening: true,
@@ -302,6 +307,11 @@ mod tests {
         let cs = run(i, &FakeSys { resolving: vec![] });
         let d = find(&cs, "daemon");
         assert!(!d.ok && d.detail.contains("0.0.9") && d.fix.as_deref().unwrap().contains("gui/501"));
+        let mut i = inputs(None, vec![]);
+        i.launch_agent_current = false;
+        let cs = run(i, &FakeSys { resolving: vec![] });
+        let a = find(&cs, "launch agent");
+        assert!(!a.ok && a.detail.contains("background priority") && a.fix.as_deref() == Some("setu setup"), "an older plist is flagged");
     }
 
     #[test]

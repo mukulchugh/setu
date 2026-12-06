@@ -203,7 +203,9 @@ pub fn git_verdicts(root: &Path, rels: &[String]) -> Vec<std::result::Result<(),
         return Vec::new();
     }
     let all = |e: String| rels.iter().map(|_| Err(e.clone())).collect::<Vec<_>>();
-    let child = Command::new("git").arg("-C").arg(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let mut check = Command::new("git");
+    crate::prio::lower_child(&mut check);
+    let child = check.arg("-C").arg(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return all(format!("git check-ignore failed: {e}")),
@@ -235,7 +237,9 @@ pub fn git_verdicts(root: &Path, rels: &[String]) -> Vec<std::result::Result<(),
     if asked.is_empty() {
         return verdicts;
     }
-    let tracked = match Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--"]).args(&asked).stderr(Stdio::null()).output() {
+    let mut ls = Command::new("git");
+    crate::prio::lower_child(&mut ls);
+    let tracked = match ls.arg("-C").arg(root).args(["ls-files", "-z", "--"]).args(&asked).stderr(Stdio::null()).output() {
         Ok(o) if o.status.success() => o.stdout,
         // As for one path: only the paths git ignores reach ls-files, so only they fail here.
         Ok(_) => return verdicts.into_iter().map(|v| v.and(Err("git ls-files failed".into()))).collect(),

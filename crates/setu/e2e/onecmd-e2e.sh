@@ -197,7 +197,7 @@ D=$!; PIDS+=("$D")
 wait_for 15 "$BIN" ls >/dev/null 2>&1 || fail "the daemon should start"
 "$BIN" adopt "$SB/oc/main" >/dev/null 2>&1 || true
 "$BIN" up "$SB/oc/main" >/dev/null || fail "up failed"
-wait_for 20 bash -c "\"$BIN\" ls | grep -q 'oc/main .*running'" || fail "the run should be running"
+wait_for 20 bash -c "\"$BIN\" ls | grep 'oc/main .*running' >/dev/null" || fail "the run should be running"
 PORT=$("$BIN" ls --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[0]["ports"]["web"])')
 sleep 4
 kill -0 "$D" 2>/dev/null || { cat "$SB/daemon.log"; fail "an unchanged binary must not restart the daemon"; }
@@ -211,7 +211,7 @@ lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 || fail "the dev server must
 "$BIN" daemon >> "$SB/daemon.log" 2>&1 &
 D=$!; PIDS+=("$D")
 wait_for 15 "$BIN" ls >/dev/null 2>&1 || fail "the next daemon should start"
-"$BIN" ls | grep -q 'oc/main .*running' || fail "the next daemon should adopt the run"
+"$BIN" ls | grep 'oc/main .*running' >/dev/null || fail "the next daemon should adopt the run"
 "$BIN" down oc/main >/dev/null
 kill "$D"; wait "$D" 2>/dev/null || true
 echo; echo "onecmd e2e: all checks passed"

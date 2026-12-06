@@ -131,6 +131,13 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
+/// Whether an installed plist runs the daemon as `plist` does now: `Interactive`, so the proxy, dev
+/// servers and setup steps it starts are not throttled (its own chores lower themselves, prio.rs).
+/// Upgrades never rewrite the file; `setu setup` does.
+pub fn plist_is_current(text: &str) -> bool {
+    text.contains("<key>ProcessType</key>\n\t<string>Interactive</string>")
+}
+
 pub fn plist(binary: &Path, path_env: &str, log: &Path) -> String {
     let bin = xml_escape(&binary.to_string_lossy());
     let log = xml_escape(&log.to_string_lossy());
@@ -164,7 +171,7 @@ pub fn plist(binary: &Path, path_env: &str, log: &Path) -> String {
 		<string>{path_env}</string>
 	</dict>
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Interactive</string>
 </dict>
 </plist>
 "#
@@ -579,12 +586,14 @@ mod tests {
     #[test]
     fn plist_is_well_formed_and_escaped() {
         let p = plist(Path::new("/a&b/setu"), "/x:/y&z", Path::new("/l/daemon.log"));
-        for k in ["<key>Label</key>", "dev.setu.daemon", "<key>ProgramArguments</key>", "<string>daemon</string>", "<key>RunAtLoad</key>", "<key>KeepAlive</key>", "<key>SuccessfulExit</key>", "<key>StandardOutPath</key>", "<key>StandardErrorPath</key>", "<key>EnvironmentVariables</key>", "<key>PATH</key>", "<key>ProcessType</key>", "<string>Background</string>"] {
+        for k in ["<key>Label</key>", "dev.setu.daemon", "<key>ProgramArguments</key>", "<string>daemon</string>", "<key>RunAtLoad</key>", "<key>KeepAlive</key>", "<key>SuccessfulExit</key>", "<key>StandardOutPath</key>", "<key>StandardErrorPath</key>", "<key>EnvironmentVariables</key>", "<key>PATH</key>", "<key>ProcessType</key>", "<string>Interactive</string>"] {
             assert!(p.contains(k), "missing {k}");
         }
         assert!(p.contains("/a&amp;b/setu") && p.contains("/x:/y&amp;z"));
         assert!(!p.contains("a&b"));
         assert_eq!(p.matches("<dict>").count(), p.matches("</dict>").count());
         assert_eq!(p.matches("<string>").count(), p.matches("</string>").count());
+        assert!(plist_is_current(&p), "a freshly written plist is current");
+        assert!(!plist_is_current(&p.replace("<string>Interactive</string>", "<string>Background</string>")), "an older Background plist is not");
     }
 }

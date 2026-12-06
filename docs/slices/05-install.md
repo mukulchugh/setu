@@ -8,6 +8,8 @@ Research: `05-install-research.md`.
   1. **Capture your login-shell PATH.** It runs `$SHELL -lic 'printf %s "$PATH"'` and stores the result in `~/.config/setu/config.toml`, so dev servers started at login find mise, bun, node and the rest. No sudo.
   2. **Install and start the daemon at login.** It writes `~/Library/LaunchAgents/dev.setu.daemon.plist` and runs `launchctl bootstrap gui/$UID`.
      - The plist is set to `RunAtLoad`, and `KeepAlive` on a crash.
+     - `ProcessType` is `Interactive`. The proxy and DNS, the dev servers and setup steps the daemon starts, and the app's requests are work the user waits on; under `Background` macOS ran all of them at scheduling priority 4 (31 is normal) with throttled disk I/O, and a disk report took about 4 times longer. The daemon's own chores (the hourly disk clean, auto-removal, the daily `brew upgrade`, emptying the worktree trash, updating Setu.app) lower themselves to background priority instead (`src/prio.rs`).
+     - Upgrading never rewrites the plist. `setu setup` does, and `setu doctor` flags an older plist.
      - It points at the stable path `$(brew --prefix)/opt/setu/bin/…` when installed with brew, or at the current binary otherwise.
      - Logs go to `~/Library/Logs/Setu/daemon.log`.
      - No sudo.
@@ -18,7 +20,7 @@ Research: `05-install-research.md`.
   4. **Record everything** in `~/.config/setu/setup.toml`. `--undo` reverses exactly what is recorded there. It only removes resolver files carrying the setu marker, and never touches anything else.
 - **`setu doctor`** checks every layer and prints the exact fix for each failure. It exits non-zero if anything fails. It checks:
   - the daemon answers, and its version matches the CLI;
-  - the LaunchAgent is loaded;
+  - the LaunchAgent is loaded, and its plist is the current one (not the older `Background` one);
   - the PATH snapshot exists, and every proc's command, such as `bun` or `inngest`, can be found on it;
   - the proxy port is listening;
   - each project domain resolves to loopback;
