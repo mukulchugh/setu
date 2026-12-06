@@ -19,6 +19,7 @@ mod claims;
 mod cloud;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod cli;
+#[cfg_attr(any(windows, feature = "inspect-only"), allow(dead_code))]
 mod config;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod cutover;
@@ -56,6 +57,7 @@ mod mcp;
 mod mcpcfg;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod migrate;
+#[cfg_attr(any(windows, feature = "inspect-only"), allow(dead_code))]
 mod naming;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod onboard;

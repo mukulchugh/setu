@@ -265,11 +265,11 @@ impl Daemon {
             let (cfg, run) = if let Some((p, r)) = w.split_once('/') {
                 (configs.into_iter().find(|c| c.project == p).ok_or_else(|| anyhow!("no project config named {p}"))?, r.to_string())
             } else {
-                let hits: Vec<_> = configs.into_iter().filter(|c| matches!(worktree::load_op(&db, &format!("{}/{w}", c.project)), Ok(Some(_)))).collect();
-                match hits.len() {
-                    1 => (hits.into_iter().next().unwrap_or_else(|| unreachable!()), w.clone()),
-                    0 => bail!("no removal record for {w}"),
-                    _ => bail!("{w} matches several projects; use project/run"),
+                let mut hits = configs.into_iter().filter(|c| matches!(worktree::load_op(&db, &format!("{}/{w}", c.project)), Ok(Some(_))));
+                match (hits.next(), hits.next()) {
+                    (Some(c), None) => (c, w.clone()),
+                    (None, _) => bail!("no removal record for {w}"),
+                    (Some(_), Some(_)) => bail!("{w} matches several projects; use project/run"),
                 }
             };
             let out = worktree::restore(&cfg, &run, &db, &archive_root)?;

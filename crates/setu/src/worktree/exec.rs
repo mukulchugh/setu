@@ -21,6 +21,7 @@ impl std::fmt::Display for ExecError {
 impl std::error::Error for ExecError {}
 
 impl ExecError {
+    #[cfg(test)] // only tests use it
     pub fn is_unknown(&self) -> bool {
         matches!(self, ExecError::Unknown(_))
     }

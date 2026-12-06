@@ -859,7 +859,7 @@ pub(crate) mod tests {
             }
         }
         // non-value surfaces (names, masks, import reports) never carry it
-        let names = format!("{:?}", secret_names(&[sc.clone()]));
+        let names = format!("{:?}", secret_names(std::slice::from_ref(&sc)));
         let masked = format!("{:?}", read_layer(&sc).unwrap().iter().map(|v| (v.name.clone(), v.secret, mask(&v.value))).collect::<Vec<_>>());
         assert!(!names.contains(secret));
         assert!(!masked.contains(secret));

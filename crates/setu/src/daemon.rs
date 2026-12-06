@@ -847,7 +847,7 @@ impl Daemon {
         let configs = self.lock().configs.clone();
         let (cfg, worktree) = naming::find_worktree(&configs, path)?
             .ok_or_else(|| anyhow!("{} is not inside a configured worktree", path.display()))?;
-        let run = naming::run_for(&cfg, &worktree);
+        let run = naming::run_for(cfg, &worktree);
         Ok(format!("{}/{run}", cfg.project))
     }
 

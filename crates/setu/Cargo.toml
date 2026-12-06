@@ -35,5 +35,18 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "time", "sync", "process", "macros", "signal", "fs"], optional = true }
 turso = { version = "=0.9.0-pre.5", default-features = false, optional = true }
 
+[lints.clippy]
+# The release build aborts on panic, so one panicking call in daemon code stops every run it
+# supervises. Return an error instead; a true invariant gets `#[expect(..., reason = "...")]`.
+# Tests may panic (clippy.toml). Only these named lints fail `scripts/lint.sh`, so lints new to a
+# later Rust release warn instead of blocking a release.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
 [package.metadata.dist]
 dist = true

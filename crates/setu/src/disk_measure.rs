@@ -1,6 +1,5 @@
 //! Clone-aware directory sizing (APFS). `logical` is the sum of file lengths; `private` is the
 //! bytes that would actually be freed by deleting the files (shared clone extents excluded).
-#![allow(dead_code)]
 
 use serde::Serialize;
 use std::fs;

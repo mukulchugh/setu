@@ -639,7 +639,7 @@ fn run(cx: &Cx) -> Result<()> {
     let caddy_note = match &f.caddy {
         Caddy::Brew => {
             bk.flag("caddy-stopped", "brew")?;
-            if !run_cmd("brew", &["services", "stop", "caddy"]).is_some_and(|(c, _)| c == 0) {
+            if run_cmd("brew", &["services", "stop", "caddy"]).is_none_or(|(c, _)| c != 0) {
                 return Err(fail("4", "brew services stop caddy failed"));
             }
             wait_port80_free(&bk)?;
@@ -647,7 +647,7 @@ fn run(cx: &Cx) -> Result<()> {
         }
         Caddy::Agent { label, plist } => {
             bk.flag("caddy-stopped", &format!("agent\t{label}\t{}", plist.display()))?;
-            if !run_cmd("launchctl", &["bootout", &format!("gui/{}/{label}", cx.uid())]).is_some_and(|(c, _)| c == 0) {
+            if run_cmd("launchctl", &["bootout", &format!("gui/{}/{label}", cx.uid())]).is_none_or(|(c, _)| c != 0) {
                 return Err(fail("4", &format!("launchctl bootout {label} failed")));
             }
             wait_port80_free(&bk)?;

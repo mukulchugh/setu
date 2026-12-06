@@ -1,5 +1,4 @@
 //! Process inspection: libproc on macOS, procfs on Linux. Unknown proof never authorizes cleanup.
-#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 
@@ -502,7 +501,8 @@ mod sys {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod tests {
     use super::*;
 
@@ -534,7 +534,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod listener_tests {
     use super::*;
 
@@ -575,7 +576,8 @@ mod listener_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod all_pids_count_tests {
     #[test]
     fn all_pids_sees_every_process() {

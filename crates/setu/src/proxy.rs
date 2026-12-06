@@ -1,12 +1,11 @@
 //! Host-routing HTTP reverse proxy. Structure adapted from jdx/pitchfork's proxy (MIT).
-#![allow(dead_code)]
 
 use crate::activity::{ActivityGuard, ActivityTracker, GuardedBody};
 use crate::model::{Lookup, Routes, RunId};
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderName, HeaderValue, ACCEPT, CONNECTION, HOST, RETRY_AFTER, UPGRADE};
+use hyper::header::{HeaderName, HeaderValue, ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE};
 use hyper::{Request, Response, StatusCode, Version};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -33,6 +32,7 @@ struct State {
     client: Client<HttpConnector, Incoming>,
 }
 
+#[cfg(test)] // only tests use it
 pub async fn serve(
     listener: TcpListener,
     routes: Arc<dyn Routes>,
@@ -155,14 +155,15 @@ fn page(status: StatusCode, title: &str, msg: &str, refresh: bool) -> Response<B
         t = esc(title),
         m = esc(msg)
     );
-    let mut b = Response::builder()
-        .status(status)
-        .header("content-type", "text/html; charset=utf-8")
-        .header("cache-control", "no-store");
+    let mut r = Response::new(full(html));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if refresh {
-        b = b.header(RETRY_AFTER, "2");
+        h.insert(RETRY_AFTER, HeaderValue::from_static("2"));
     }
-    b.body(full(html)).unwrap()
+    r
 }
 
 fn boxed<B>(b: B) -> Body
@@ -407,19 +408,13 @@ async fn forward(
             h.insert("x-forwarded-host", v);
         }
     }
-    h.insert(
-        "x-forwarded-for",
-        HeaderValue::from_str(&peer.ip().to_string()).unwrap(),
-    );
+    // An IP address always prints as a valid header value.
+    if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
+        h.insert("x-forwarded-for", v);
+    }
     h.insert("x-forwarded-proto", HeaderValue::from_static("http"));
-    h.insert(
-        "x-forwarded-port",
-        HeaderValue::from_str(&local_port.to_string()).unwrap(),
-    );
-    h.insert(
-        HOPS_HEADER,
-        HeaderValue::from_str(&(hops + 1).to_string()).unwrap(),
-    );
+    h.insert("x-forwarded-port", HeaderValue::from(local_port));
+    h.insert(HOPS_HEADER, HeaderValue::from(hops.saturating_add(1)));
 
     let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
 
@@ -788,6 +783,8 @@ mod tests {
             r.contains("http-equiv=\"refresh\"") && r.to_lowercase().contains("retry-after: 2"),
             "{r}"
         );
+        let head = r.to_lowercase();
+        assert!(head.contains("content-type: text/html; charset=utf-8") && head.contains("cache-control: no-store"), "{r}");
         assert_eq!(m.starts.load(Ordering::SeqCst), 2);
     }
 

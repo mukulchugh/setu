@@ -10,6 +10,7 @@
 ## Build and test
 - One worktree per lane: `setu new setu <branch> --from origin/main`. Build in that worktree's own `target/`, which the rust-cargo preset cleans a week after the lane goes idle. Never point `CARGO_TARGET_DIR` at a shared checkout; per-lane dirs there are invisible to Setu and once grew to 38 GB.
 - `cargo test`: unit and integration. It must stay at zero warnings.
+- `scripts/lint.sh`: clippy on both builds (default and `inspect-only`). It fails on `unwrap`, `expect`, `panic!` and similar in non-test code, because the release build aborts on panic and that stops every run. Return an error instead; a real invariant gets `#[expect(clippy::…, reason = "…")]`. Fix its warnings too. `release.sh` runs it.
 - `crates/setu/e2e/*-e2e.sh <binary>`: each script runs in its own HOME and SETU_HOME, on non-80 ports.
 - `scripts/test-cutover-sandbox.sh <binary>`: `setu migrate` run and rollback in a fake home.
 - `scripts/test-swift.sh`: the app tests. They work with Command Line Tools only.

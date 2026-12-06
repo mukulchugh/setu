@@ -60,6 +60,12 @@ if ! cargo test -q > "$WORK/test.log" 2>&1; then
 fi
 grep -E "^test result" "$WORK/test.log"
 
+say "running scripts/lint.sh"
+if ! bash scripts/lint.sh > "$WORK/lint.log" 2>&1; then
+  grep -E "^error" -A6 "$WORK/lint.log" | head -40 >&2
+  die "lint failed: daemon code must not unwrap, expect or panic (see crates/setu/Cargo.toml [lints.clippy])"
+fi
+
 say "building Setu.app (universal, uses the Homebrew-installed setu)"
 SETU_APP_UNIVERSAL=1 SETU_APP_NO_CLI=1 bash scripts/bundle-swift.sh > "$WORK/app.log" 2>&1 || { tail -20 "$WORK/app.log"; die "Setu.app build failed"; }
 [ "$(lipo -archs target-swift/Setu.app/Contents/MacOS/SetuApp)" = "x86_64 arm64" ] || die "Setu.app is not universal"

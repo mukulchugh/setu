@@ -1,4 +1,5 @@
 // Embeds every `recipes/*.toml` in the binary: dropping a file there is all it takes to ship a recipe.
+#![expect(clippy::unwrap_used, reason = "a build script reports failure by panicking")]
 use std::fmt::Write as _;
 
 fn main() {

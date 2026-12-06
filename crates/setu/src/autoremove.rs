@@ -988,6 +988,7 @@ mod tests {
     }
 
     /// Run one sweep with a fake clock; returns decisions and the audit lines.
+    #[expect(clippy::too_many_arguments, reason = "a test driver: each argument is one knob a test turns")]
     fn run(f: &Fx, items: &[Item], p: &Policy, st: &mut AutoState, now: u64, day: &str, gh: &dyn Fn(&Path, &str) -> std::result::Result<String, String>, dry: bool) -> (Vec<Decision>, Vec<(String, String)>) {
         let log = RefCell::new(Vec::new());
         let audit = |op: &str, run: &str, _x: Value| log.borrow_mut().push((op.to_string(), run.to_string()));
@@ -1569,8 +1570,7 @@ mod tests {
         let f = fx("bounded-cap");
         let o = new_wt(&f, "feat/capped");
         let it = item(&f, &o, Some(2 * DAY));
-        let mut st = AutoState::default();
-        st.removals = Removals { day: "d".into(), count: policy().daily_cap };
+        let mut st = AutoState { removals: Removals { day: "d".into(), count: policy().daily_cap }, ..AutoState::default() };
         st.candidates.insert(it.key.clone(), Candidate { since: T0 - DAY, reason: "old proof".into() });
         let before = st.clone();
         let gh = |_: &Path, _: &str| -> std::result::Result<String, String> { panic!("cap must short circuit GitHub") };
@@ -1729,7 +1729,7 @@ mod tests {
         // The newest worktrees (by HEAD commit time): the ones a real sweep asks GitHub about.
         let mut wts: Vec<(i64, PathBuf)> = list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).filter(|p| p.is_dir() && p.join(".git").is_file())
             .map(|p| (git(&p, &["log", "-1", "--format=%ct"], GIT_QUICK).ok().and_then(|o| o.text().trim().parse().ok()).unwrap_or(0), p)).collect();
-        wts.sort_by(|a, b| b.0.cmp(&a.0));
+        wts.sort_by_key(|w| std::cmp::Reverse(w.0));
         let wts: Vec<PathBuf> = wts.into_iter().take(n).map(|(_, p)| p).collect();
         let main = wts.first().cloned().unwrap();
         let mut t = [Duration::ZERO; 6];

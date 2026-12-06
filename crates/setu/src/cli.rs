@@ -521,16 +521,18 @@ async fn ls_cmd(args: &[String]) -> Result<()> {
     }
     for r in list {
         let mb = r["ram_bytes"].as_u64().unwrap_or(0) / (1024 * 1024);
+        let tags = format!("{}{}", if r["pinned"].as_bool() == Some(true) { " pinned" } else { "" }, r["profile"].as_str().map(|p| format!(" [{p}]")).unwrap_or_default());
+        let url = format!("{}{}", r["url"].as_str().unwrap_or(""), match r["aliases"].as_array().map_or(0, Vec::len) {
+            0 => String::new(),
+            n => format!(" +{n}"),
+        });
         println!(
             "{:<44} {:<9} {:>6} MB{}  {}{}",
             r["run"].as_str().unwrap_or("?"),
             r["status"].as_str().unwrap_or("?"),
             mb,
-            format!("{}{}", if r["pinned"].as_bool() == Some(true) { " pinned" } else { "" }, r["profile"].as_str().map(|p| format!(" [{p}]")).unwrap_or_default()),
-            format!("{}{}", r["url"].as_str().unwrap_or(""), match r["aliases"].as_array().map_or(0, Vec::len) {
-                0 => String::new(),
-                n => format!(" +{n}"),
-            }),
+            tags,
+            url,
             r["note"].as_str().map(|n| format!("  ({n})")).unwrap_or_default(),
         );
         for p in r["proc_states"].as_array().into_iter().flatten().filter(|p| p["state"] == "off") {
@@ -1151,7 +1153,7 @@ async fn import_v1(args: &[String]) -> Result<()> {
     }
     cutover::ledger_append(json!({ "action": "import-v1-start", "rows": plan.rows.len() }))?;
     for c in &plan.configs {
-        std::fs::create_dir_all(&paths::projects_dir())?;
+        std::fs::create_dir_all(paths::projects_dir())?;
         // create_new: never overwrite a config that appeared since the plan.
         use std::io::Write;
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&c.path) {
