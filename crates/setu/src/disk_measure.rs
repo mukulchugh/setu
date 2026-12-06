@@ -61,8 +61,16 @@ pub fn measure_with(root: &Path, skip: &std::collections::BTreeSet<PathBuf>, thr
         size.add(walk(&work, dev, skip));
         return size;
     }
+    let chore = crate::prio::is_chore();
     std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(|| walk(&work, dev, skip))).collect();
+        let handles: Vec<_> = (0..threads.max(1))
+            .map(|_| {
+                s.spawn(|| {
+                    crate::prio::follow(chore);
+                    walk(&work, dev, skip)
+                })
+            })
+            .collect();
         for h in handles {
             match h.join() {
                 Ok(part) => size.add(part),

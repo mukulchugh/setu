@@ -44,6 +44,7 @@ pub fn exec(mut cmd: Command, timeout: Duration) -> std::result::Result<Out, Exe
         return Err(ExecError::Unknown("evaluation cancelled or budget exhausted".into()));
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    crate::prio::lower_child(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| ExecError::Unknown(format!("could not run {:?}: {e}", cmd.get_program())))?;
     let drain = |s: Option<Box<dyn Read + Send>>| {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));

@@ -20,7 +20,9 @@ wait_for() { # wait_for <seconds> <cmd...>
   for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done
   return 1
 }
-is_running() { "$BIN" ls | grep -q "$1 *running"; }
+# grep reads all of `setu ls` here: under pipefail, `grep -q` exits at the first match and the
+# still-writing `setu ls` then fails with SIGPIPE (exit 141), failing a check that matched.
+is_running() { "$BIN" ls | grep "$1 *running" >/dev/null; }
 
 rm -rf "${SB:?}"
 mkdir -p "$SB/seed" "$SETU_HOME/config/projects"
@@ -129,7 +131,7 @@ echo "$EV" | grep -q '"op": "autoremove-skipped"' || fail "skip not audited"
 
 step "the unmerged dirty branch was never touched"
 [ -f "$D/wip.txt" ] || fail "dirty worktree was touched"
-"$BIN" ls | grep -q 'ar/feat-dirty' || fail "dirty run should still be registered"
+"$BIN" ls | grep 'ar/feat-dirty' >/dev/null || fail "dirty run should still be registered"
 
 step "pin keeps a candidate: restore, make it a candidate, pin, and it survives past grace"
 "$BIN" restore ar/feat-merged >/dev/null

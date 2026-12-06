@@ -74,13 +74,17 @@ pub fn install(ctx: &Ctx) -> Result<String> {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&old);
     // ditto keeps symlinks, permissions and the code signature of a bundle intact.
-    let st = Command::new("ditto").arg(src).arg(&tmp).status().context("running ditto")?;
+    let mut ditto = Command::new("ditto");
+    crate::prio::lower_child(&mut ditto);
+    let st = ditto.arg(src).arg(&tmp).status().context("running ditto")?;
     if !st.success() {
         let _ = std::fs::remove_dir_all(&tmp);
         bail!("could not copy {} to {}", src.display(), tmp.display());
     }
     // A quarantine flag makes Gatekeeper refuse the copy; absent is the normal case, so the result is ignored.
-    let _ = Command::new("xattr").args(["-dr", "com.apple.quarantine"]).arg(&tmp).output();
+    let mut xattr = Command::new("xattr");
+    crate::prio::lower_child(&mut xattr);
+    let _ = xattr.args(["-dr", "com.apple.quarantine"]).arg(&tmp).output();
     let had_old = dest.exists();
     if had_old {
         std::fs::rename(&dest, &old).with_context(|| format!("moving the old {} aside", dest.display()))?;

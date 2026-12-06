@@ -68,6 +68,8 @@ mod ports;
 #[cfg_attr(any(windows, feature = "inspect-only"), allow(dead_code))]
 mod presets;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
+mod prio;
+#[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod procinfo;
 #[cfg_attr(any(windows, feature = "inspect-only"), allow(dead_code))]
 mod project;

@@ -1069,6 +1069,7 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
         .run("launchctl", &["print", &format!("gui/{}/{LABEL}", sys.uid())])
         .map(|(code, _)| code == 0)
         .unwrap_or(false);
+    let launch_agent_current = std::fs::read_to_string(crate::setup::Layout::real().plist).map(|t| crate::setup::plist_is_current(&t)).unwrap_or(true);
     let proxy_binding = crate::globalcfg::read_proxy_binding();
     let proxy_port = proxy_binding.as_ref().map(|b| b.port).or(gcfg.proxy_port).unwrap_or(crate::globalcfg::DEFAULT_PROXY_PORT);
     let proxy_listening = std::net::TcpStream::connect_timeout(
@@ -1081,6 +1082,7 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
             daemon_ping,
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
             launch_agent_loaded,
+            launch_agent_current,
             gcfg,
             projects: crate::config::load_all()?,
             proxy_listening,

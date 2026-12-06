@@ -77,7 +77,7 @@ WT="$SB/app/feat/one"
 [ -f "$WT/setup-install.txt" ] || fail "setup step did not run"
 grep -q "installing for feat-one" "$SETU_HOME/logs/e2e/feat-one/setup.log" || fail "setup.log missing output"
 [ -z "$(git -C "$WT" status --porcelain)" ] || fail "new worktree should be clean"
-for _ in $(seq 1 50); do "$BIN" ls | grep -q "e2e/feat-one *running" && break; sleep 0.3; done
+for _ in $(seq 1 50); do "$BIN" ls | grep "e2e/feat-one *running" >/dev/null && break; sleep 0.3; done
 "$BIN" ls | grep "e2e/feat-one" | grep -q running || fail "run did not reach running"
 "$BIN" ls
 
@@ -122,7 +122,7 @@ grep -q "custom URL(s) dropped: demo.e2e.local" "$SB/rm.out" || fail "rm should 
 git -C "$SB/app.git" show-ref --verify refs/heads/feat/one >/dev/null || fail "branch must be kept"
 ARCH=$(ls "$SETU_HOME"/archive/e2e/feat-one/*.tar)
 tar -tf "$ARCH" | grep -q "local.db" || fail "archive should hold local.db"
-if "$BIN" ls | grep -q "e2e/feat-one"; then fail "run should be dropped from ls"; fi
+if "$BIN" ls | grep "e2e/feat-one" >/dev/null; then fail "run should be dropped from ls"; fi
 echo "archive: $ARCH ($(tar -tf "$ARCH" | tr '\n' ' '))"
 OUT2=$("$BIN" rm e2e/feat-one 2>&1 || true); echo "second rm: $OUT2"; case "$OUT2" in *"already removed"*) ;; *) fail "second rm should be a no-op";; esac
 
@@ -133,7 +133,7 @@ grep -q "custom URLs added with .setu alias. are not restored" "$SB/restore.out"
 [ "$(cat "$WT/local.db")" = "precious rows" ] || fail "local.db not restored"
 [ -L "$WT/.env.local" ] || fail "link not recreated"
 [ "$(git -C "$WT" rev-parse --abbrev-ref HEAD)" = "feat/one" ] || fail "wrong branch after restore"
-"$BIN" ls | grep -q "e2e/feat-one" || fail "restored run should be listed"
+"$BIN" ls | grep "e2e/feat-one" >/dev/null || fail "restored run should be listed"
 
 step "main is never removable; stale claim by dead pid can be taken over"
 "$BIN" adopt "$SB/app/main"
