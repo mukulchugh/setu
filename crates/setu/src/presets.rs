@@ -4,7 +4,10 @@ use crate::config::{convert_disk, RawDisk};
 use crate::model::{DiskItem, DiskStore};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 /// A disk item as written in config: the item plus the `disabled` flag.
@@ -96,85 +99,142 @@ fn seg_match(pat: &str, name: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
+/// One directory's UTF-8 entry names with their kinds.
+type Listing = Rc<[(String, Kind)]>;
+
+/// What an entry is, read without following symlinks: a symlink to a directory is `Other`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Dir,
+    Other,
+}
+
+/// Directory listings and `lstat` results under one root, each read once and shared by every
+/// pattern expanded against it. The disk report expands about 20 item patterns per worktree,
+/// mostly over the same top three levels: listing each directory once, and taking entry types
+/// from the listing instead of an `lstat` per entry, is what keeps that fast across hundreds of
+/// worktrees. Use one per root and per pass: it does not see later changes on disk.
+#[derive(Default)]
+pub struct Tree {
+    lists: RefCell<HashMap<PathBuf, Listing>>,
+    stats: RefCell<HashMap<PathBuf, Option<Kind>>>,
+}
+
+impl Tree {
+    /// The UTF-8 names in `dir` with their kinds; an unreadable `dir` lists as empty.
+    fn list(&self, dir: &Path) -> Listing {
+        if let Some(l) = self.lists.borrow().get(dir) {
+            return l.clone();
+        }
+        let l: Listing = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        // The listing's own type (d_type), which never follows a symlink.
+                        let kind = if e.file_type().is_ok_and(|t| t.is_dir()) { Kind::Dir } else { Kind::Other };
+                        Some((name, kind))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.lists.borrow_mut().insert(dir.to_path_buf(), l.clone());
+        l
+    }
+
+    /// `lstat`, cached; None when nothing is there. Literal names keep using `lstat` so they
+    /// match exactly as before (a case-insensitive volume finds `Dist` for `dist`).
+    fn stat(&self, p: &Path) -> Option<Kind> {
+        if let Some(k) = self.stats.borrow().get(p) {
+            return *k;
+        }
+        let k = std::fs::symlink_metadata(p).ok().map(|m| if m.is_dir() { Kind::Dir } else { Kind::Other });
+        self.stats.borrow_mut().insert(p.to_path_buf(), k);
+        k
+    }
+
+    fn is_real_dir(&self, p: &Path) -> bool {
+        self.stat(p) == Some(Kind::Dir)
+    }
+
+    /// See `expand_paths`.
+    pub fn expand(&self, root: &Path, pattern: &str) -> Vec<PathBuf> {
+        let segs: Vec<&str> = pattern.split('/').collect();
+        let mut cur = vec![root.to_path_buf()];
+        for (i, seg) in segs.iter().enumerate() {
+            let last = i + 1 == segs.len();
+            let mut next = Vec::new();
+            for dir in &cur {
+                if seg.contains('*') {
+                    for (name, kind) in self.list(dir).iter() {
+                        if name == "node_modules" || name == ".git" || !seg_match(seg, name) {
+                            continue;
+                        }
+                        if last || *kind == Kind::Dir {
+                            next.push(dir.join(name));
+                        }
+                    }
+                } else {
+                    let p = dir.join(seg);
+                    // Literal segments: the final one need only exist (even as a symlink).
+                    if last {
+                        if self.stat(&p).is_some() {
+                            next.push(p);
+                        }
+                    } else if self.is_real_dir(&p) {
+                        next.push(p);
+                    }
+                }
+            }
+            cur = next;
+            if cur.is_empty() {
+                break;
+            }
+        }
+        cur.sort();
+        cur.dedup();
+        cur
+    }
+
+    /// Every existing path of a disk item under `root` that its markers allow, sorted. This is
+    /// the one place item paths are expanded, so the disk report, disk clean and `rm` (which
+    /// skips archiving declared paths) always agree on what an item covers.
+    pub fn item_paths(&self, root: &Path, item: &DiskItem) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = item
+            .paths
+            .iter()
+            .flat_map(|p| self.expand(root, p))
+            .filter(|p| self.marked(p.parent(), &item.next_to) && self.marked(Some(p.as_path()), &item.contains))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Does `dir` hold an entry named like one of `markers` (empty: no requirement)? Never
+    /// follows a symlinked `dir`; the marker itself may be any kind of entry.
+    fn marked(&self, dir: Option<&Path>, markers: &[String]) -> bool {
+        if markers.is_empty() {
+            return true;
+        }
+        let Some(dir) = dir.filter(|d| self.is_real_dir(d)) else { return false };
+        markers.iter().any(|m| {
+            if m.contains('*') {
+                self.list(dir).iter().any(|(n, _)| seg_match(m, n))
+            } else {
+                self.stat(&dir.join(m)).is_some()
+            }
+        })
+    }
+}
+
 /// Expand `pattern` (relative, `/`-separated, `*` wildcards within a segment) under `root`.
 /// Never follows symlinks: a symlinked directory is not descended into, but a symlink that
 /// is the final match is returned so callers can refuse it. Wildcard segments never match
-/// `node_modules` or `.git`. Only existing paths are returned, sorted.
+/// `node_modules` or `.git`. Only existing paths are returned, sorted. Expanding several
+/// patterns under one root: share a `Tree`.
 pub fn expand_paths(root: &Path, pattern: &str) -> Vec<PathBuf> {
-    let segs: Vec<&str> = pattern.split('/').collect();
-    let mut cur = vec![root.to_path_buf()];
-    for (i, seg) in segs.iter().enumerate() {
-        let last = i + 1 == segs.len();
-        let mut next = Vec::new();
-        for dir in &cur {
-            if seg.contains('*') {
-                let Ok(rd) = std::fs::read_dir(dir) else { continue };
-                for e in rd.flatten() {
-                    let name = e.file_name();
-                    let Some(name) = name.to_str() else { continue };
-                    if name == "node_modules" || name == ".git" || !seg_match(seg, name) {
-                        continue;
-                    }
-                    let p = dir.join(name);
-                    if last || is_real_dir(&p) {
-                        next.push(p);
-                    }
-                }
-            } else {
-                let p = dir.join(seg);
-                // Literal segments: the final one need only exist (even as a symlink).
-                if last {
-                    if std::fs::symlink_metadata(&p).is_ok() {
-                        next.push(p);
-                    }
-                } else if is_real_dir(&p) {
-                    next.push(p);
-                }
-            }
-        }
-        cur = next;
-        if cur.is_empty() {
-            break;
-        }
-    }
-    cur.sort();
-    cur.dedup();
-    cur
-}
-
-/// Every existing path of a disk item under `root` that its markers allow, sorted. This is the
-/// one place item paths are expanded, so the disk report, disk clean and `rm` (which skips
-/// archiving declared paths) always agree on what an item covers.
-pub fn item_paths(root: &Path, item: &DiskItem) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = item
-        .paths
-        .iter()
-        .flat_map(|p| expand_paths(root, p))
-        .filter(|p| marked(p.parent(), &item.next_to) && marked(Some(p.as_path()), &item.contains))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Does `dir` hold an entry named like one of `markers` (empty: no requirement)? Never follows
-/// a symlinked `dir`; the marker itself may be any kind of entry.
-fn marked(dir: Option<&Path>, markers: &[String]) -> bool {
-    if markers.is_empty() {
-        return true;
-    }
-    let Some(dir) = dir.filter(|d| is_real_dir(d)) else { return false };
-    markers.iter().any(|m| {
-        if m.contains('*') {
-            std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| seg_match(m, n))))
-        } else {
-            std::fs::symlink_metadata(dir.join(m)).is_ok()
-        }
-    })
-}
-
-fn is_real_dir(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+    Tree::default().expand(root, pattern)
 }
 
 fn matches(root: &Path, marker: &str) -> bool {
@@ -249,6 +309,10 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item_paths(root: &Path, item: &DiskItem) -> Vec<PathBuf> {
+        Tree::default().item_paths(root, item)
+    }
     use crate::model::DiskKind;
     use std::time::Duration;
 
@@ -352,6 +416,108 @@ mod tests {
         for (r, c) in refused {
             eprintln!("  refused {c}x: {r}");
         }
+    }
+
+    /// The matcher before `Tree`: one `read_dir` per pattern and an `lstat` per entry. Kept as
+    /// the reference that `tree_matches_the_old_matcher_on_real_worktrees` compares against.
+    mod old {
+        use super::super::seg_match;
+        use crate::model::DiskItem;
+        use std::path::{Path, PathBuf};
+
+        fn is_real_dir(p: &Path) -> bool {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+        }
+
+        pub fn expand_paths(root: &Path, pattern: &str) -> Vec<PathBuf> {
+            let segs: Vec<&str> = pattern.split('/').collect();
+            let mut cur = vec![root.to_path_buf()];
+            for (i, seg) in segs.iter().enumerate() {
+                let last = i + 1 == segs.len();
+                let mut next = Vec::new();
+                for dir in &cur {
+                    if seg.contains('*') {
+                        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+                        for e in rd.flatten() {
+                            let name = e.file_name();
+                            let Some(name) = name.to_str() else { continue };
+                            if name == "node_modules" || name == ".git" || !seg_match(seg, name) {
+                                continue;
+                            }
+                            let p = dir.join(name);
+                            if last || is_real_dir(&p) {
+                                next.push(p);
+                            }
+                        }
+                    } else {
+                        let p = dir.join(seg);
+                        if last {
+                            if std::fs::symlink_metadata(&p).is_ok() {
+                                next.push(p);
+                            }
+                        } else if is_real_dir(&p) {
+                            next.push(p);
+                        }
+                    }
+                }
+                cur = next;
+                if cur.is_empty() {
+                    break;
+                }
+            }
+            cur.sort();
+            cur.dedup();
+            cur
+        }
+
+        fn marked(dir: Option<&Path>, markers: &[String]) -> bool {
+            if markers.is_empty() {
+                return true;
+            }
+            let Some(dir) = dir.filter(|d| is_real_dir(d)) else { return false };
+            markers.iter().any(|m| {
+                if m.contains('*') {
+                    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| seg_match(m, n))))
+                } else {
+                    std::fs::symlink_metadata(dir.join(m)).is_ok()
+                }
+            })
+        }
+
+        pub fn item_paths(root: &Path, item: &DiskItem) -> Vec<PathBuf> {
+            let mut out: Vec<PathBuf> =
+                item.paths.iter().flat_map(|p| expand_paths(root, p)).filter(|p| marked(p.parent(), &item.next_to) && marked(Some(p.as_path()), &item.contains)).collect();
+            out.sort();
+            out.dedup();
+            out
+        }
+    }
+
+    /// `SETU_PRESET_SCAN=<bare repo> cargo test tree_matches -- --ignored --nocapture`: every
+    /// shipped item over every worktree, old matcher against `Tree`, same paths, both timed.
+    #[test]
+    #[ignore]
+    fn tree_matches_the_old_matcher_on_real_worktrees() {
+        let Some(repo) = std::env::var_os("SETU_PRESET_SCAN").map(PathBuf::from) else { return };
+        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(["worktree", "list", "--porcelain"]).output().unwrap();
+        let wts: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).filter(|p| p.join(".git").is_file()).collect();
+        let items: Vec<&DiskItem> = all().iter().flat_map(|p| p.items.iter().map(|i| &i.item)).collect();
+        // Warm the file system cache first, so neither timing pays for cold metadata.
+        for w in &wts {
+            items.iter().for_each(|i| drop(old::item_paths(w, i)));
+        }
+        let t = std::time::Instant::now();
+        let before: Vec<Vec<PathBuf>> = wts.iter().flat_map(|w| items.iter().map(move |i| old::item_paths(w, i))).collect();
+        let old_time = t.elapsed();
+        let t = std::time::Instant::now();
+        let after: Vec<Vec<PathBuf>> = wts.iter().flat_map(|w| {
+            let tree = Tree::default();
+            items.iter().map(|i| tree.item_paths(w, i)).collect::<Vec<_>>()
+        }).collect();
+        let new_time = t.elapsed();
+        let found: usize = after.iter().map(Vec::len).sum();
+        eprintln!("{} worktrees x {} items: {found} paths; old {old_time:.2?}, Tree {new_time:.2?}", wts.len(), items.len());
+        assert_eq!(before, after, "Tree must find exactly what the old matcher found");
     }
 
     #[test]

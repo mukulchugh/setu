@@ -247,8 +247,9 @@ pub fn in_use(worktrees: &[PathBuf]) -> Result<(BTreeSet<String>, usize), String
     let mut set = BTreeSet::new();
     let mut files = 0;
     for wt in worktrees {
-        let locks: Vec<PathBuf> = ["bun.lock", "*/bun.lock", "*/*/bun.lock"].iter().flat_map(|p| crate::presets::expand_paths(wt, p)).collect();
-        for b in ["bun.lockb", "*/bun.lockb", "*/*/bun.lockb"].iter().flat_map(|p| crate::presets::expand_paths(wt, p)) {
+        let tree = crate::presets::Tree::default();
+        let locks: Vec<PathBuf> = ["bun.lock", "*/bun.lock", "*/*/bun.lock"].iter().flat_map(|p| tree.expand(wt, p)).collect();
+        for b in ["bun.lockb", "*/bun.lockb", "*/*/bun.lockb"].iter().flat_map(|p| tree.expand(wt, p)) {
             if !b.with_extension("lock").exists() {
                 return Err(format!("{} has only a binary bun.lockb, which Setu cannot read", b.display()));
             }

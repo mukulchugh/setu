@@ -259,6 +259,25 @@ struct EnvList: Decodable, Sendable {
     enum CodingKeys: String, CodingKey { case vars }
 }
 
+/// `env.summary`: how many variables each layer holds. Counts only; empty layers are absent.
+struct EnvSummary: Decodable, Sendable, Equatable {
+    var global: Int
+    var projects: [String: Int]
+    var worktrees: [String: Int]
+    init(global: Int = 0, projects: [String: Int] = [:], worktrees: [String: Int] = [:]) {
+        self.global = global
+        self.projects = projects
+        self.worktrees = worktrees
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        global = c.val(.global, 0)
+        projects = c.val(.projects, [:])
+        worktrees = c.val(.worktrees, [:])
+    }
+    enum CodingKeys: String, CodingKey { case global, projects, worktrees }
+}
+
 struct EffectiveVar: Decodable, Sendable, Hashable {
     var name: String
     var source: String

@@ -120,3 +120,23 @@ private func report(_ json: String) throws -> ImportReport {
     #expect(r.newCount == 1)
     #expect(r.existing == ["OLD"])
 }
+
+/// An empty "All projects" layer must not hide variables set elsewhere.
+@Test func startsOnALayerThatHasVariables() {
+    let s = EnvSummary(projects: ["shop": 5], worktrees: ["blog/main": 1])
+    #expect(startingLayer(s, projects: ["admin", "blog", "shop"], runs: ["blog/main"]) == EnvLayer(scope: "project", target: "shop"))
+    #expect(startingLayer(EnvSummary(worktrees: ["blog/main": 1]), projects: ["blog"], runs: ["blog/main"]) == EnvLayer(scope: "worktree", target: "blog/main"))
+    #expect(startingLayer(EnvSummary(global: 2, projects: ["shop": 5]), projects: ["shop"], runs: []) == EnvLayer(scope: "global"))
+    #expect(startingLayer(EnvSummary(), projects: ["shop"], runs: ["shop/main"]) == nil)
+    // A project with variables but no run on screen cannot be picked.
+    #expect(startingLayer(EnvSummary(projects: ["gone": 3]), projects: ["shop"], runs: []) == nil)
+}
+
+@Test func anEmptyLayerSaysWhereVariablesAre() {
+    let s = EnvSummary(global: 1, projects: ["shop": 5], worktrees: ["shop/feat-a": 2])
+    #expect(otherLayersWithVariables(s, except: EnvLayer(scope: "project", target: "admin")) == "Variables are set in All projects (1), shop (5), shop/feat-a (2).")
+    #expect(otherLayersWithVariables(s, except: EnvLayer(scope: "global")) == "Variables are set in shop (5), shop/feat-a (2).")
+    #expect(otherLayersWithVariables(EnvSummary(), except: nil) == nil)
+    let many = EnvSummary(projects: ["a": 1, "b": 1, "c": 1, "d": 1, "e": 1, "f": 1])
+    #expect(otherLayersWithVariables(many, except: nil) == "Variables are set in a (1), b (1), c (1), d (1) and 2 more.")
+}

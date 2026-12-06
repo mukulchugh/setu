@@ -69,3 +69,29 @@ extension ImportReport {
         return s
     }
 }
+
+/// Where the Environment page opens. "All projects" when it has variables; otherwise the first
+/// project, then the first worktree, that does, so the page does not open on an empty layer
+/// while variables exist elsewhere. nil: nowhere has any, keep the default.
+func startingLayer(_ s: EnvSummary, projects: [String], runs: [String]) -> EnvLayer? {
+    if s.global > 0 { return EnvLayer(scope: "global") }
+    if let p = projects.sorted().first(where: { (s.projects[$0] ?? 0) > 0 }) { return EnvLayer(scope: "project", target: p) }
+    if let r = runs.sorted().first(where: { (s.worktrees[$0] ?? 0) > 0 }) { return EnvLayer(scope: "worktree", target: r) }
+    return nil
+}
+
+/// For an empty layer: the other layers that do hold variables, most specific last, at most
+/// `limit` named. nil when there are none.
+func otherLayersWithVariables(_ s: EnvSummary, except current: EnvLayer?, limit: Int = 4) -> String? {
+    var parts: [String] = []
+    if s.global > 0, current?.scope != "global" { parts.append("All projects (\(s.global))") }
+    for (p, n) in s.projects.sorted(by: { $0.key < $1.key }) where n > 0 && current != EnvLayer(scope: "project", target: p) {
+        parts.append("\(p) (\(n))")
+    }
+    for (r, n) in s.worktrees.sorted(by: { $0.key < $1.key }) where n > 0 && current != EnvLayer(scope: "worktree", target: r) {
+        parts.append("\(r) (\(n))")
+    }
+    guard !parts.isEmpty else { return nil }
+    let shown = parts.prefix(limit).joined(separator: ", ")
+    return "Variables are set in " + shown + (parts.count > limit ? " and \(parts.count - limit) more" : "") + "."
+}

@@ -45,6 +45,7 @@ Research: `02-env-research.md`.
 | Request | Returns |
 |---|---|
 | `env.list {scope, target?}` | `{vars:[{name, secret, preview?}]}` |
+| `env.summary` | `{global, projects:{name:count}, worktrees:{run:count}}`, counts only, layers with none left out |
 | `env.effective {run}` | `{vars:[{name, source, secret, preview?, overrides?:[source]}]}` |
 | `env.set {scope, target?, name, value, secret?}` | `{name, secret, applies:"next start"}` (no value) |
 | `env.unset {scope, target?, name}` | Confirmation |

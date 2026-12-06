@@ -122,6 +122,7 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             let sc = scope(d, req)?;
             blocking(d, move |d| d.env_list(&sc)).await
         }
+        "env.summary" => blocking(d, |d| Ok(d.env_summary())).await,
         "env.effective" => {
             let run = s(req, "run").ok_or_else(|| anyhow!("env.effective needs a run"))?.to_string();
             blocking(d, move |d| d.env_effective(&run)).await

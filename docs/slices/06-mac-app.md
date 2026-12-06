@@ -12,11 +12,11 @@ Research:
   - If the daemon is down, the popover says so and offers a "Start daemon" button.
 - **Window**, with a segmented control across the top for four views:
   - **Runs:** a table of runs with URL, status, RAM, ports and note, and a Start/Stop/Restart/Open action per row. Selecting a row shows its logs, last 2,000 lines, polled once a second while visible. Logs come from the daemon, so they are already redacted of secrets.
-  - **Env:** a scope picker (Global, a project, or a worktree), a table of names with a source chip, and values masked for secrets.
+  - **Env:** a scope picker (Global, a project, or a worktree), a table of names with a source chip, and values masked for secrets. It opens on Global when that has variables, otherwise on the first project (then worktree) that does (`env.summary`); an empty scope names the scopes that have variables.
     - Buttons: Add, Edit, Remove, Import (file picker; the daemon parses it and returns names only), and Reveal. Reveal copies the value to the clipboard, marked "concealed" so clipboard managers skip it, and clears it after 30 s. Each reveal is audited.
     - Secrets are entered in an NSAlert sheet with an NSSecureTextField.
     - An "Effective" toggle shows the merged env for a selected run.
-  - **Disk:** a "Refresh" button runs `disk.report` (it is expensive, so it never runs automatically). The view lists items per worktree with their real size, whether each is cleanable, and why, plus a "Clean now" button that applies.
+  - **Disk:** `disk.report` runs when the page first opens and on "Measure". The daemon checks worktrees in parallel and runs one report at a time. The view lists items per worktree with their real size, whether each is cleanable, and why, plus a "Clean now" button that applies.
   - **Settings:** the setup status, which runs `setu doctor` and shows the result, and a version line.
 - **Low memory.** The window is released on close, so its GPU surfaces go. Polling is idle-aware: `ls` every 2 s while the popover or window is visible, every 10 s otherwise. Logs and env are fetched only while their view is visible.
 - **Packaging.** `scripts/bundle.sh` builds `Setu.app`:

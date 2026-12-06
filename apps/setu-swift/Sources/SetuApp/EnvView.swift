@@ -63,6 +63,10 @@ struct EnvView: View {
     @State private var editor: EditorItem?
     @State private var removing: RemoveItem?
     @State private var importPlan: ImportPlan?
+    /// Variable counts per layer, for the starting layer and the empty-layer hint.
+    @State private var summary: EnvSummary?
+    /// The starting layer is chosen once, and never after the user picked a scope.
+    @State private var placed = false
 
     struct ImportPlan {
         var path: String
@@ -143,6 +147,10 @@ struct EnvView: View {
         } else if rows.isEmpty, !loading {
             ContentUnavailableView {
                 Label("No variables", systemImage: "list.bullet.rectangle")
+            } description: {
+                if let s = summary, let elsewhere = otherLayersWithVariables(s, except: loader.rowsScope) {
+                    Text(elsewhere)
+                }
             } actions: {
                 if kind != .effective {
                     Button("Add", systemImage: "plus") { openEditor(nil) }
@@ -191,7 +199,7 @@ struct EnvView: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItemGroup {
             if loading || store.busy > 0 { ProgressView().controlSize(.small) }
-            Picker("Scope", selection: $kind) {
+            Picker("Scope", selection: Binding(get: { kind }, set: { placed = true; kind = $0 })) {
                 ForEach(EnvKind.allCases) { k in
                     Image(systemName: k.symbol).help(k.word).accessibilityLabel(k.word).tag(k)
                 }
@@ -228,6 +236,8 @@ struct EnvView: View {
     }
 
     private func load() async {
+        // The counts load beside the rows, never in front of them.
+        async let counted: Void = loadSummary()
         let scope = loadScope
         let run = effRun
         await loader.load(scope) {
@@ -237,6 +247,25 @@ struct EnvView: View {
             }
             let l: EnvList = try await store.daemon.call(request("env.list", scope?.wire ?? [:]))
             return l.vars.map { EnvRow(name: $0.name, secret: $0.secret, preview: $0.preview) }
+        }
+        await counted
+    }
+
+    /// Counts per layer. On the first load with runs known, an untouched page whose "All
+    /// projects" layer is empty moves to a layer that has variables.
+    private func loadSummary() async {
+        guard let s: EnvSummary = try? await store.daemon.call(request("env.summary"), timeout: 10) else { return }
+        summary = s
+        guard !placed, !store.runs.isEmpty else { return }
+        placed = true
+        guard kind == .global, project.isEmpty, runName.isEmpty,
+              let start = startingLayer(s, projects: projects, runs: runNames), start.scope != "global" else { return }
+        if start.scope == "project" {
+            project = start.target ?? ""
+            kind = .project
+        } else {
+            runName = start.target ?? ""
+            kind = .worktree
         }
     }
 

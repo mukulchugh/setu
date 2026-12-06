@@ -35,6 +35,23 @@ pub(super) fn all_worktrees(db: &Db, configs: &[ProjectConfig], runs: &BTreeMap<
     out
 }
 
+/// `f` over `items` on up to `workers` threads, results in input order.
+fn par_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> = items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers.clamp(1, items.len().max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = f(item);
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            });
+        }
+    });
+    slots.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
 impl Daemon {
     /// `disk.report`: declared items per worktree, stores health, volume free space. With
     /// `measure_worktrees`, also each worktree's own files outside its declared items (`rest`):
@@ -44,6 +61,10 @@ impl Daemon {
         let db = self.db.clone();
         let cache = self.store_sizes.clone();
         tokio::task::spawn_blocking(move || {
+            // One report at a time: each already uses about one thread per core, and the app
+            // asks again on every visit to its Disk page. A second request waits for the first.
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             let policy = disk::Policy { measure: true, measure_deps, include_unmanaged: false };
             let now = disk::now_secs();
             let uniq = disk::unique_stores(&configs);
@@ -73,29 +94,23 @@ impl Daemon {
                 // Each worktree's own files: two worktrees at a time, each walked on half the
                 // measuring threads, so the report uses about one thread per core in all.
                 let rest: Vec<Option<disk_measure::Size>> = if measure_worktrees {
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let slots: Vec<std::sync::Mutex<Option<disk_measure::Size>>> = all.iter().map(|_| std::sync::Mutex::new(None)).collect();
                     let inner = (disk_measure::default_threads() / 2).max(1);
-                    std::thread::scope(|ws| {
-                        for _ in 0..2 {
-                            ws.spawn(|| loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some((cfg, wt)) = all.get(i) else { break };
-                                let quick = disk::Policy { measure: false, measure_deps: false, include_unmanaged: false };
-                                let skip: BTreeSet<PathBuf> = disk::candidates(cfg, wt, quick, now).into_iter().map(|c| c.path).collect();
-                                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_measure::measure_with(&wt.worktree, &skip, inner));
-                            });
-                        }
-                    });
-                    slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+                    par_map(&all, 2, |(cfg, wt)| {
+                        let quick = disk::Policy { measure: false, measure_deps: false, include_unmanaged: false };
+                        let skip: BTreeSet<PathBuf> = disk::candidates(cfg, wt, quick, now).into_iter().map(|c| c.path).collect();
+                        Some(disk_measure::measure_with(&wt.worktree, &skip, inner))
+                    })
                 } else {
                     vec![None; all.len()]
                 };
+                // Declared items, several worktrees at a time: each one lists its directories,
+                // checks for live processes and measures small trees, so it mostly waits on the
+                // file system. One at a time, 478 worktrees took about 90 s.
+                let workers = disk_measure::default_threads();
+                let items = par_map(&all, workers, |(cfg, wt)| disk::candidates_with(cfg, wt, policy, now, 1));
+                let free = all.last().map_or(0, |(_, wt)| disk::free_bytes(&wt.worktree));
                 let mut worktrees = Vec::new();
-                let mut free = 0;
-                for ((cfg, wt), rest) in all.iter().zip(rest) {
-                    free = disk::free_bytes(&wt.worktree);
-                    let items = disk::candidates(cfg, wt, policy, now);
+                for (((_, wt), rest), items) in all.iter().zip(rest).zip(items) {
                     if items.is_empty() && rest.is_none() {
                         continue;
                     }
