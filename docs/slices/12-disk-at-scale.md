@@ -8,7 +8,7 @@ Status: **proposal**, written 18 Nov and updated 5 Dec. The incident is in `docs
 | D, ports freed on stop | Partly: 0.1.13 reclaims ports from long-idle stopped runs when the range is full. |
 | E, lazy optional-process ports | Not built. |
 | A and B, dependency and output clean | Not built for dependencies (`deps` items are kept). `setu up` installs a missing tree first; `setu deps ensure` does not exist. |
-| C, approved removal | Shipped: `autoremove --plan/--apply` (0.1.14) and adoption of worktrees made outside Setu (0.1.15). Proposed: a fair daily cap for hourly auto-removal (#55, 0.1.16, unreleased). |
+| C, approved removal | Shipped: `autoremove --plan/--apply` (0.1.14), adoption of worktrees made outside Setu (0.1.15), and a rotating sweep so the daily cap is shared fairly (0.1.16). |
 | G, hardlink trial | Not done. |
 
 What is left to approve is F's warning, D and E, A and B with `setu deps ensure`, and G.
