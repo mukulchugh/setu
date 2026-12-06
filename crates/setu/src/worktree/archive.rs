@@ -8,7 +8,8 @@ use super::*;
 pub fn irreplaceable(wt: &Path, declared: &[DiskItem]) -> Result<Vec<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
     let out = git(wt, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], GIT_SLOW).map_err(|e| anyhow!("listing ignored files: {e}"))?;
-    let declared_abs: Vec<PathBuf> = declared.iter().flat_map(|i| presets::item_paths(wt, i)).collect();
+    let tree = presets::Tree::default();
+    let declared_abs: Vec<PathBuf> = declared.iter().flat_map(|i| tree.item_paths(wt, i)).collect();
     let mut result = Vec::new();
     for raw in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let rel = PathBuf::from(std::ffi::OsStr::from_bytes(raw));

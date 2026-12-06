@@ -44,6 +44,11 @@ private func fixture(_ name: String) throws -> Data {
     #expect(runs[0].ramBytes == 5)
 }
 
+@Test func envSummaryDecodes() throws {
+    let s: EnvSummary = try decodeReply(fixture("env-summary"))
+    #expect(s == EnvSummary(global: 0, projects: ["shop": 5], worktrees: ["shop/feat-a": 2]))
+}
+
 @Test func envListMasksSecrets() throws {
     let g: EnvList = try decodeReply(fixture("env-list-global"))
     let v = try #require(g.vars.first { $0.name == "STRIPE_SECRET_KEY" })

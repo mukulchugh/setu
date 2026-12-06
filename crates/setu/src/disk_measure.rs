@@ -56,6 +56,11 @@ pub fn measure_with(root: &Path, skip: &std::collections::BTreeSet<PathBuf>, thr
     }
     let work = Work::new(root.to_path_buf());
     let dev = root_md.dev();
+    if threads <= 1 {
+        // A caller that already runs many measurements at once: no extra thread per call.
+        size.add(walk(&work, dev, skip));
+        return size;
+    }
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(|| walk(&work, dev, skip))).collect();
         for h in handles {

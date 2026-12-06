@@ -518,6 +518,20 @@ async fn b5_an_edited_config_secret_is_journaled_for_redaction() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn env_summary_counts_each_layer_and_never_names_a_variable() {
+    let f = fixture(&[], "");
+    assert_eq!(f.d.env_summary(), json!({ "global": 0, "projects": {}, "worktrees": {} }));
+    let id = f.d.lock().state.runs[&f.k].spec.id.clone();
+    env::write_var(&env::Scope::Project("tp".into()), "API_URL", "http://local", Some(false)).unwrap();
+    env::write_var(&env::Scope::Project("tp".into()), "TOKEN_SECRET", "sk-0123456789abcdef", Some(true)).unwrap();
+    env::write_var(&env::Scope::Worktree(id), "PORT_HINT", "1", Some(false)).unwrap();
+    let s = f.d.env_summary();
+    assert_eq!(s, json!({ "global": 0, "projects": { "tp": 2 }, "worktrees": { "tp/r": 1 } }));
+    let text = s.to_string();
+    assert!(!text.contains("API_URL") && !text.contains("sk-") && !text.contains("local"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_worktree_runs_with_its_selected_profile() {
     let f = fixture(&[], "");
     let id = f.d.lock().state.runs[&f.k].spec.id.clone();

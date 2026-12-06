@@ -54,30 +54,56 @@ pub struct Policy {
 
 /// All existing paths of every declared item in one worktree, with eligibility.
 pub fn candidates(cfg: &ProjectConfig, wt: &WorktreeInfo, policy: Policy, now: u64) -> Vec<Candidate> {
+    candidates_with(cfg, wt, policy, now, disk_measure::default_threads())
+}
+
+/// `candidates`, measuring each item on `threads` threads: a caller that already runs several
+/// worktrees at once passes fewer, so the total stays near one thread per core.
+pub fn candidates_with(cfg: &ProjectConfig, wt: &WorktreeInfo, policy: Policy, now: u64, threads: usize) -> Vec<Candidate> {
     let live_reason = liveness(wt);
     let mut out = Vec::new();
+    // Paths that passed every check but git's, checked together below: (index in out, rel).
+    let mut pending: Vec<(usize, String)> = Vec::new();
+    let mut root = None;
+    let tree = presets::Tree::default();
     for item in &cfg.disk_items {
-        {
-            for path in presets::item_paths(&wt.worktree, item) {
-                let size = (policy.measure && (item.kind != DiskKind::Deps || policy.measure_deps))
-                    .then(|| disk_measure::measure(&path));
-                let verdict = match &live_reason {
-                    Some(r) => Err(r.clone()),
-                    None => judge(item, wt, &path, policy, now),
-                };
-                let (eligible, reason) = match verdict {
-                    Ok(r) => (true, r),
-                    Err(r) => (false, r),
-                };
-                out.push(Candidate {
-                    run: format!("{}/{}", wt.project, wt.run),
-                    item: item.name.clone(),
-                    kind: item.kind,
-                    path,
-                    size,
-                    eligible,
-                    reason,
-                });
+        for path in tree.item_paths(&wt.worktree, item) {
+            let size = (policy.measure && (item.kind != DiskKind::Deps || policy.measure_deps))
+                .then(|| disk_measure::measure_with(&path, &Default::default(), threads));
+            let verdict = match &live_reason {
+                Some(r) => Err(r.clone()),
+                None => judge_policy(item, wt, policy, now).and_then(|reason| contained(&wt.worktree, &path).map(|c| (reason, c))).map(|(reason, (r, rel))| {
+                    pending.push((out.len(), rel));
+                    root = Some(r);
+                    reason
+                }),
+            };
+            let (eligible, reason) = match verdict {
+                Ok(r) => (true, r),
+                Err(r) => (false, r),
+            };
+            out.push(Candidate {
+                run: format!("{}/{}", wt.project, wt.run),
+                item: item.name.clone(),
+                kind: item.kind,
+                path,
+                size,
+                eligible,
+                reason,
+            });
+        }
+    }
+    if let Some(root) = root {
+        let rels: Vec<String> = pending.iter().map(|(_, r)| r.clone()).collect();
+        let mut verdicts = git_verdicts(&root, &rels);
+        // One verdict per path, or none of them passes: a path never skips git's checks.
+        if verdicts.len() != pending.len() {
+            verdicts = pending.iter().map(|_| Err("git checks did not answer for every path".into())).collect();
+        }
+        for ((i, _), v) in pending.iter().zip(verdicts) {
+            if let Err(r) = v {
+                out[*i].eligible = false;
+                out[*i].reason = r;
             }
         }
     }
@@ -104,6 +130,13 @@ fn liveness(wt: &WorktreeInfo) -> Option<String> {
 
 /// Age and policy rules; safety rules are checked separately in `check_safe`.
 fn judge(item: &DiskItem, wt: &WorktreeInfo, path: &Path, policy: Policy, now: u64) -> std::result::Result<String, String> {
+    let reason = judge_policy(item, wt, policy, now)?;
+    check_safe(&wt.worktree, path)?;
+    Ok(reason)
+}
+
+/// `judge` without the path checks: the item's clean policy against the run's stop time.
+fn judge_policy(item: &DiskItem, wt: &WorktreeInfo, policy: Policy, now: u64) -> std::result::Result<String, String> {
     let Some(after) = item.clean_after else {
         return Err(match item.kind {
             DiskKind::Deps => "dependencies are kept (no clean policy)".into(),
@@ -120,7 +153,6 @@ fn judge(item: &DiskItem, wt: &WorktreeInfo, path: &Path, policy: Policy, now: u
         None if policy.include_unmanaged => {}
         None => return Err("Setu has no record of when this run stopped".into()),
     }
-    check_safe(&wt.worktree, path)?;
     Ok(match wt.stopped_at {
         Some(s) => format!("stopped {} ago (policy {})", human_secs(now.saturating_sub(s)), human_secs(after.as_secs())),
         None => "not run by Setu; included on request".into(),
@@ -130,6 +162,12 @@ fn judge(item: &DiskItem, wt: &WorktreeInfo, path: &Path, policy: Policy, now: u
 /// Path containment, no symlinks anywhere from the worktree root down, git-ignored,
 /// and no tracked files underneath.
 pub fn check_safe(worktree: &Path, path: &Path) -> std::result::Result<(), String> {
+    let (root, rel) = contained(worktree, path)?;
+    git_verdicts(&root, &[rel]).pop().unwrap_or_else(|| Err("git checks returned nothing".into()))
+}
+
+/// The file-system half of `check_safe`: the canonical worktree root and `path` relative to it.
+fn contained(worktree: &Path, path: &Path) -> std::result::Result<(PathBuf, String), String> {
     let root = worktree.canonicalize().map_err(|e| format!("worktree unreadable: {e}"))?;
     let rel = path.strip_prefix(worktree).map_err(|_| "path is not under the worktree".to_string())?;
     if rel.as_os_str().is_empty() {
@@ -151,29 +189,72 @@ pub fn check_safe(worktree: &Path, path: &Path) -> std::result::Result<(), Strin
     if !real.starts_with(&root) || real == root {
         return Err("path resolves outside the worktree".into());
     }
-    let rel_s = rel.to_string_lossy().to_string();
-    let ignored = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["check-ignore", "-q", "--", &rel_s])
-        .status()
-        .map_err(|e| format!("git check-ignore failed: {e}"))?;
-    if !ignored.success() {
-        return Err("git does not ignore this path".into());
+    Ok((root, rel.to_string_lossy().to_string()))
+}
+
+/// The git half of `check_safe` for several paths under one worktree root, in two git runs in
+/// all instead of two per path: `check-ignore --stdin`, then one `ls-files` over the paths git
+/// ignores. A tracked file `ls-files` prints is matched to the path it lies in; one that matches
+/// none of them (a pathspec git read as a pattern) refuses every path, never just its own.
+pub fn git_verdicts(root: &Path, rels: &[String]) -> Vec<std::result::Result<(), String>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if rels.is_empty() {
+        return Vec::new();
     }
-    let tracked = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["ls-files", "--", &rel_s])
-        .output()
-        .map_err(|e| format!("git ls-files failed: {e}"))?;
-    if !tracked.status.success() {
-        return Err("git ls-files failed".into());
+    let all = |e: String| rels.iter().map(|_| Err(e.clone())).collect::<Vec<_>>();
+    let child = Command::new("git").arg("-C").arg(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return all(format!("git check-ignore failed: {e}")),
+    };
+    let input: Vec<u8> = rels.iter().flat_map(|r| r.bytes().chain([0])).collect();
+    // Written whole before reading: check-ignore answers as it reads, and the list is small.
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(&input) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return all(format!("git check-ignore failed: {e}"));
+        }
     }
-    if !tracked.stdout.is_empty() {
-        return Err("git tracks files under this path".into());
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return all(format!("git check-ignore failed: {e}")),
+    };
+    // Exit 0: some are ignored; 1: none are. Anything else, as for one path: none is.
+    let ignored: std::collections::BTreeSet<&[u8]> = match out.status.code() {
+        Some(0) => out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).collect(),
+        _ => Default::default(),
+    };
+    if ignored.iter().any(|i| !rels.iter().any(|r| r.as_bytes() == *i)) {
+        return all("git check-ignore printed a path it was not asked about".into());
     }
-    Ok(())
+    let mut verdicts: Vec<std::result::Result<(), String>> =
+        rels.iter().map(|r| if ignored.contains(r.as_bytes()) { Ok(()) } else { Err("git does not ignore this path".into()) }).collect();
+    let asked: Vec<&String> = rels.iter().filter(|r| ignored.contains(r.as_bytes())).collect();
+    if asked.is_empty() {
+        return verdicts;
+    }
+    let tracked = match Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--"]).args(&asked).stderr(Stdio::null()).output() {
+        Ok(o) if o.status.success() => o.stdout,
+        // As for one path: only the paths git ignores reach ls-files, so only they fail here.
+        Ok(_) => return verdicts.into_iter().map(|v| v.and(Err("git ls-files failed".into()))).collect(),
+        Err(e) => return verdicts.into_iter().map(|v| v.and(Err(format!("git ls-files failed: {e}")))).collect(),
+    };
+    for file in tracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let under = |r: &String| file == r.as_bytes() || (file.starts_with(r.as_bytes()) && file.get(r.len()) == Some(&b'/'));
+        let mut matched = false;
+        for (r, v) in rels.iter().zip(verdicts.iter_mut()) {
+            if ignored.contains(r.as_bytes()) && under(r) {
+                matched = true;
+                *v = Err("git tracks files under this path".into());
+            }
+        }
+        if !matched {
+            return all("git ls-files listed a file under none of the paths; refusing all of them".into());
+        }
+    }
+    verdicts
 }
 
 /// Delete one candidate after re-checking liveness and safety. Returns the volume
@@ -182,10 +263,11 @@ pub fn clean_one(cfg: &ProjectConfig, wt: &WorktreeInfo, path: &Path, policy: Po
     if let Some(r) = liveness(wt) {
         bail!("{}: {r}", path.display());
     }
+    let tree = presets::Tree::default();
     let item = cfg
         .disk_items
         .iter()
-        .find(|i| presets::item_paths(&wt.worktree, i).iter().any(|x| x == path))
+        .find(|i| tree.item_paths(&wt.worktree, i).iter().any(|x| x == path))
         .ok_or_else(|| anyhow::anyhow!("{} is not a declared item", path.display()))?;
     if let Err(r) = judge(item, wt, path, policy, now_secs()) {
         bail!("{}: {r}", path.display());
@@ -382,6 +464,113 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::time::Duration;
+
+    /// `check_safe` before the git checks were batched: two git runs per path. The reference
+    /// `batched_checks_match_per_path_checks_on_real_worktrees` compares against.
+    fn old_check_safe(worktree: &Path, path: &Path) -> std::result::Result<(), String> {
+        let (root, rel_s) = contained(worktree, path)?;
+        let ignored = Command::new("git").arg("-C").arg(&root).args(["check-ignore", "-q", "--", &rel_s]).status().map_err(|e| format!("git check-ignore failed: {e}"))?;
+        if !ignored.success() {
+            return Err("git does not ignore this path".into());
+        }
+        let tracked = Command::new("git").arg("-C").arg(&root).args(["ls-files", "--", &rel_s]).output().map_err(|e| format!("git ls-files failed: {e}"))?;
+        if !tracked.status.success() {
+            return Err("git ls-files failed".into());
+        }
+        if !tracked.stdout.is_empty() {
+            return Err("git tracks files under this path".into());
+        }
+        Ok(())
+    }
+
+    /// `SETU_DISK_BENCH=1 cargo test batched_checks_match -- --ignored --nocapture`: this
+    /// machine's real projects and worktrees (read-only; nothing is cleaned), every worktree
+    /// treated as stopped long ago so every item reaches the clean checks. The batched report
+    /// must give exactly the per-path verdicts; then old and new are timed.
+    #[test]
+    #[ignore]
+    fn batched_checks_match_per_path_checks_on_real_worktrees() {
+        if std::env::var_os("SETU_DISK_BENCH").is_none() {
+            return;
+        }
+        use std::time::Instant;
+        let configs = crate::config::load_all().unwrap();
+        let all: Vec<(ProjectConfig, WorktreeInfo)> = configs
+            .iter()
+            .flat_map(|c| {
+                crate::naming::list_worktrees(&c.repo).unwrap_or_default().into_iter().map(move |wt| {
+                    let run = crate::naming::run_for(c, &wt);
+                    (c.clone(), WorktreeInfo { project: c.project.clone(), run, worktree: wt, status: None, stopped_at: Some(0), claimed_by: None })
+                })
+            })
+            .collect();
+        let now = now_secs();
+        let policy = Policy { include_unmanaged: false, measure: true, measure_deps: false };
+        let old_way = |c: &ProjectConfig, wt: &WorktreeInfo| -> Vec<(PathBuf, bool, String)> {
+            let live = liveness(wt);
+            c.disk_items
+                .iter()
+                .flat_map(|it| presets::Tree::default().item_paths(&wt.worktree, it).into_iter().map(move |p| (it, p)))
+                .map(|(it, p)| {
+                    if it.kind != DiskKind::Deps {
+                        let _ = disk_measure::measure(&p);
+                    }
+                    let v = match &live {
+                        Some(r) => Err(r.clone()),
+                        None => judge_policy(it, wt, policy, now).and_then(|r| old_check_safe(&wt.worktree, &p).map(|()| r)),
+                    };
+                    (p, v.is_ok(), v.unwrap_or_else(|e| e))
+                })
+                .collect()
+        };
+        let new_way = |c: &ProjectConfig, wt: &WorktreeInfo, threads: usize| -> Vec<(PathBuf, bool, String)> {
+            candidates_with(c, wt, policy, now, threads).into_iter().map(|c| (c.path, c.eligible, c.reason)).collect()
+        };
+        all.iter().for_each(|(c, wt)| drop(new_way(c, wt, 1)));
+        let t = Instant::now();
+        let before: Vec<_> = all.iter().map(|(c, wt)| old_way(c, wt)).collect();
+        let old_time = t.elapsed();
+        let t = Instant::now();
+        let after: Vec<_> = all.iter().map(|(c, wt)| new_way(c, wt, 1)).collect();
+        let new_time = t.elapsed();
+        let t = Instant::now();
+        let workers = disk_measure::default_threads();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((c, wt)) = all.get(i) else { break };
+                    let _ = new_way(c, wt, 1);
+                });
+            }
+        });
+        let par_time = t.elapsed();
+        let items: usize = after.iter().map(Vec::len).sum();
+        let eligible = after.iter().flatten().filter(|x| x.1).count();
+        eprintln!("{} worktrees, {items} items, {eligible} eligible", all.len());
+        eprintln!("old, one at a time {old_time:.2?}; new, one at a time {new_time:.2?}; new, {workers} at a time {par_time:.2?}");
+        // Agents start and stop work in these worktrees while the passes run, so an item whose
+        // verdict was "processes are working" in either pass is set aside, and counted.
+        let busy = |x: &(PathBuf, bool, String)| x.2.contains("are working in this worktree");
+        let (mut compared, mut busy_skipped, mut diffs) = (0, 0, 0);
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(b.len(), a.len(), "same items in both passes");
+            for (x, y) in b.iter().zip(a) {
+                if busy(x) || busy(y) {
+                    busy_skipped += 1;
+                    continue;
+                }
+                compared += 1;
+                if x != y {
+                    diffs += 1;
+                    eprintln!("DIFF {}\n  per-path: {} {:?}\n  batched:  {} {:?}", x.0.display(), x.1, x.2, y.1, y.2);
+                }
+            }
+        }
+        eprintln!("verdicts compared {compared}, differing {diffs}, set aside as busy {busy_skipped}");
+        assert_eq!(diffs, 0, "batched verdicts must equal per-path verdicts");
+    }
 
     fn git_repo() -> tempfile_lite::Dir {
         let d = tempfile_lite::Dir::new();

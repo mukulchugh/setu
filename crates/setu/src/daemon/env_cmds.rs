@@ -40,6 +40,20 @@ impl Daemon {
         Ok(json!({ "scope": scope.label(), "vars": vars }))
     }
 
+    /// How many variables each layer holds: global, each project, each worktree with any.
+    /// Counts only, never names or values. The app opens on a layer that has variables and,
+    /// for an empty one, says where they are. Profiles are left out; a layer that cannot be
+    /// read counts as empty here (`env.list` reports its error).
+    pub fn env_summary(&self) -> Value {
+        let (configs, runs) = self.snapshot();
+        let count = |s: &env::Scope| env::read_layer(s).map_or(0, |v| v.len());
+        let projects: serde_json::Map<String, Value> =
+            configs.iter().map(|c| (c.project.clone(), count(&env::Scope::Project(c.project.clone())))).filter(|(_, n)| *n > 0).map(|(k, n)| (k, n.into())).collect();
+        let worktrees: serde_json::Map<String, Value> =
+            runs.iter().map(|(k, r)| (k.clone(), count(&env::Scope::Worktree(r.spec.id.clone())))).filter(|(_, n)| *n > 0).map(|(k, n)| (k, n.into())).collect();
+        json!({ "global": count(&env::Scope::Global), "projects": projects, "worktrees": worktrees })
+    }
+
     /// Every name a run receives, with the layer it comes from. Secrets masked.
     pub fn env_effective(&self, wanted: &str) -> Result<Value> {
         let k = self.resolve(wanted)?;
