@@ -295,6 +295,7 @@ setu restore feat-login             # bring it back, archived files included
 setu forget feat-login              # unregister only; files untouched
 ```
 
+- **`--from`:** a branch, tag or commit; Setu fetches first. A local branch name such as `main` means `origin/main` when that has everything the local branch has, because a fetch never moves the local branch. A local branch with commits of its own is used as is.
 - **What `setu rm` checks before deleting:** it refuses if the worktree has uncommitted or untracked changes, unpushed commits (unless proven merged), a live process inside it, or a writer claim. Ignored files that can't be rebuilt, such as local databases, are archived first in `~/.local/share/setu/archive/`.
 - **Writer claims.** `setu claim <run>` tells other agents and Setu that you're editing this worktree. While it's held, removal, restart from another actor, and disk cleaning are refused. `setu release` drops it, and a claim whose process has died is considered stale.
 - **Auto-removal** is off by default. Turn it on in the [global config](#global-config) and Setu removes worktrees that are proven merged, or that are clean, fully pushed and idle past `idle_after`. It waits out a grace period and removes at most `daily_cap` a day. Each candidate is shown in `setu ls` and the app before removal, and pinning it keeps it. Anything with local changes or unpushed work is never removed automatically.
