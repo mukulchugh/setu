@@ -136,7 +136,8 @@ step "pin keeps a candidate: restore, make it a candidate, pin, and it survives 
 "$BIN" up "$M" >/dev/null
 wait_for 20 is_running ar/feat-merged || fail "restored run did not start"
 "$BIN" down ar/feat-merged
-"$BIN" autoremove | grep -q "candidate-added" || fail "expected a new candidate"
+OUT=$("$BIN" autoremove 2>&1) || true
+echo "$OUT" | grep -q "candidate-added" || fail "expected a new candidate; autoremove said: $OUT"
 "$BIN" pin ar/feat-merged >/dev/null
 sleep 3
 OUT=$("$BIN" autoremove); echo "$OUT"

@@ -842,9 +842,14 @@ mod tests {
         let m = Mock::new();
         let up = upstream(|_| text("hello-from-up")).await;
         m.set("w.test", Lookup::Up { run: rid("w"), port: up });
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let ls = bind_loopback(free).expect("loopback bind");
-        assert_eq!(ls.len(), 2, "127.0.0.1 and ::1");
+        // A port free on 127.0.0.1 a moment ago can be taken (by a parallel test) before it is bound
+        // again, on either family: try a few fresh ports before calling it a failure.
+        let (free, ls) = (0..20)
+            .find_map(|_| {
+                let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+                bind_loopback(port).ok().filter(|ls| ls.len() == 2).map(|ls| (port, ls))
+            })
+            .expect("no port was free on both 127.0.0.1 and ::1 in 20 tries");
         tokio::spawn(serve_all(ls, m.clone(), ActivityTracker::new()));
         for addr in [SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, free)), SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, free))] {
             let mut s = TcpStream::connect(addr).await.unwrap();

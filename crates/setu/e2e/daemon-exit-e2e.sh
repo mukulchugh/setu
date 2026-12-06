@@ -45,7 +45,8 @@ start_daemon() {
 }
 stop_daemon() { kill -TERM "$DAEMON_PID"; for _ in $(seq 1 50); do kill -0 "$DAEMON_PID" 2>/dev/null || { DAEMON_PID=""; return 0; }; sleep 0.2; done; fail "daemon did not exit"; }
 field() { "$BIN" ls --json | python3 -I -c 'import json,sys; r=[x for x in json.load(sys.stdin) if x["run"]==sys.argv[1]][0]; v=r[sys.argv[2]]; print(v["web"] if isinstance(v,dict) else v)' "$1" "$2"; }
-pid_of_port() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1; }
+# Empty (not a failure) while nothing listens yet: under pipefail a bare `lsof | head` would end the script.
+pid_of_port() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1 || true; }
 wait_status() { for _ in $(seq 1 100); do [ "$(field "$1" status)" = "$2" ] && return 0; sleep 0.2; done; return 1; }
 code() { local h; h=$(field "$1" url | sed -E 's#^https?://##; s#[:/].*##'); curl -s -o /dev/null -m 10 -w '%{http_code}' -H "Host: $h" http://127.0.0.1:17787/; }
 

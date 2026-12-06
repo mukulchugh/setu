@@ -86,7 +86,9 @@ mod tests {
         assert!(lock.try_lock().is_err(), "a second evaluation cannot overlap live work");
         owner.abort();
         let _ = owner.await;
-        assert!(tokio::time::timeout(Duration::from_secs(2), done_rx).await.unwrap().unwrap());
+        // The proof is the value: only a killed `sleep 5` makes exec fail. The wait just has to be
+        // longer than that sleep, so a busy machine (2 s was too short under load) cannot fail it.
+        assert!(tokio::time::timeout(Duration::from_secs(10), done_rx).await.unwrap().unwrap());
         tokio::time::timeout(Duration::from_secs(2), async {
             while lock.try_lock().is_err() { tokio::task::yield_now().await; }
         }).await.unwrap();

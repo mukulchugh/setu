@@ -7,6 +7,8 @@ BIN="${1:?path to setu binary}"
 SB=$(mktemp -d /tmp/setu-heavy-e2e.XXXXXX)
 export SETU_HOME="$SB/home"
 export SETU_TEST_PRESSURE=1   # normal pressure, whatever this machine is doing
+# Start outside any heavy job, even when run from inside one (an older Setu's marker names no slots directory).
+unset SETU_HEAVY
 mkdir -p "$SETU_HOME/config"
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "${SB:?}"; }

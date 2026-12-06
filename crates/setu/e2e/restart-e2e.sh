@@ -43,7 +43,8 @@ DAEMON_PID=$!
 for _ in $(seq 1 50); do "$BIN" ls >/dev/null 2>&1 && break; sleep 0.2; done
 "$BIN" adopt "$SB/rs/main" >/dev/null; "$BIN" adopt "$SB/rs/ext" >/dev/null
 field() { "$BIN" ls --json | python3 -I -c 'import json,sys; r=[x for x in json.load(sys.stdin) if x["run"]==sys.argv[1]][0]; print(r[sys.argv[2]] if not isinstance(r[sys.argv[2]],dict) else r[sys.argv[2]]["web"])' "$1" "$2"; }
-pid_of_port() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1; }
+# Empty (not a failure) while nothing listens yet: under pipefail a bare `lsof | head` would end the script.
+pid_of_port() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1 || true; }
 wait_up() { for _ in $(seq 1 100); do [ "$(field "$1" status)" = running ] && p=$(field "$1" ports) && [ -n "$(pid_of_port "$p")" ] && return 0; sleep 0.2; done; return 1; }
 
 echo "== managed run: restart replaces its process"

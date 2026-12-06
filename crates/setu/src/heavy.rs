@@ -21,8 +21,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Set for the job's own processes: a `setu heavy` inside a heavy job runs straight through
-/// instead of waiting for a slot its parent holds.
+/// Set for the job's own processes to the slots directory it holds a slot in: a `setu heavy`
+/// inside that job runs straight through instead of waiting for a slot its parent holds.
 const NESTED_ENV: &str = "SETU_HEAVY";
 const POLL: Duration = Duration::from_secs(5);
 
@@ -132,6 +132,7 @@ pub fn slots_dir() -> PathBuf {
 
 /// A held slot. Dropping it (or the process exiting) frees the slot.
 pub struct Slot {
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests check which slot a job got"))]
     pub index: usize,
     file: File,
 }
@@ -264,10 +265,10 @@ pub fn main(args: &[String]) -> Result<()> {
     if cmd.is_empty() {
         bail!("usage: setu heavy -- <command> [args...]   (or `setu heavy` for the slots in use)");
     }
-    if std::env::var_os(NESTED_ENV).is_some() {
-        return exec(&cmd, None);
-    }
     let dir = slots_dir();
+    if nested_in(std::env::var_os(NESTED_ENV).as_deref(), &dir) {
+        return exec(&cmd, None, &dir);
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let started = Instant::now();
     let mut said = String::new();
@@ -289,7 +290,7 @@ pub fn main(args: &[String]) -> Result<()> {
                 if !said.is_empty() {
                     eprintln!("setu heavy: starting after {}s", started.elapsed().as_secs());
                 }
-                return exec(&cmd, Some(slot));
+                return exec(&cmd, Some(slot), &dir);
             }
             Err(why) => {
                 if started.elapsed() >= wait_max {
@@ -306,6 +307,15 @@ pub fn main(args: &[String]) -> Result<()> {
     }
 }
 
+/// Is this process already inside a heavy job on these slots? Only the same slots directory
+/// counts: a sandbox with its own SETU_HOME (a test, a second install) run from inside a real job
+/// takes its own slots. A value with no `/` was written by Setu 0.1.16 or older (the slot
+/// index), and still counts, so a job started before an upgrade is never made to wait on itself.
+fn nested_in(marker: Option<&std::ffi::OsStr>, dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    marker.is_some_and(|v| !v.as_bytes().contains(&b'/') || Path::new(v) == dir)
+}
+
 /// The running job, for the signal handler.
 static JOB: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
@@ -318,10 +328,10 @@ extern "C" fn pass_on(sig: libc::c_int) {
 }
 
 /// Run the job in the foreground with the slot held, pass stop signals on to it, and exit with its status.
-fn exec(cmd: &[String], slot: Option<Slot>) -> Result<()> {
+fn exec(cmd: &[String], slot: Option<Slot>, dir: &Path) -> Result<()> {
     let mut child = std::process::Command::new(&cmd[0])
         .args(&cmd[1..])
-        .env(NESTED_ENV, slot.as_ref().map(|s| s.index.to_string()).unwrap_or_else(|| "nested".into()))
+        .env(NESTED_ENV, dir)
         .spawn()
         .with_context(|| format!("running {}", cmd[0]))?;
     JOB.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
@@ -581,6 +591,19 @@ mod tests {
     }
 
     const CALM: MemState = MemState { level: Some(1), free_percent: Some(60), swap_used: Some(0), swap_total: Some(0), ram: None };
+
+    #[test]
+    fn only_a_job_on_the_same_slots_counts_as_nested() {
+        let dir = Path::new("/home/a/.local/share/setu/heavy");
+        let os = |s: &str| std::ffi::OsString::from(s);
+        assert!(!nested_in(None, dir));
+        assert!(nested_in(Some(&os("/home/a/.local/share/setu/heavy")), dir));
+        // A sandbox (own SETU_HOME) inside a real job takes its own slots.
+        assert!(!nested_in(Some(&os("/tmp/sandbox/home/heavy")), dir));
+        // Values from 0.1.16 and older (slot index or "nested") still count.
+        assert!(nested_in(Some(&os("0")), dir));
+        assert!(nested_in(Some(&os("nested")), dir));
+    }
 
     #[test]
     fn a_second_job_waits_under_pressure_or_low_free_memory() {
