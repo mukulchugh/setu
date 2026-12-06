@@ -259,6 +259,36 @@ fn base_resolution() {
 }
 
 #[test]
+fn a_local_branch_name_resolves_to_origin_unless_it_has_commits_of_its_own() {
+    let f = fx("stale-local");
+    let main = WorktreeCfg::default();
+    // Same commit: origin/main has everything local main has.
+    assert_eq!(resolve_base(&f.repo, &main, Some("main")).unwrap(), "origin/main");
+    // origin moves on; the fetch updates origin/main but never local main.
+    let seed = f.root.join("seed");
+    fs::write(seed.join("later.txt"), "later\n").unwrap();
+    g(&seed, &["add", "."]);
+    g(&seed, &["commit", "-q", "-m", "later"]);
+    g(&seed, &["push", "-q", f.origin.to_str().unwrap(), "main"]);
+    g(&f.repo, &["fetch", "-q", "origin"]);
+    assert_ne!(g(&f.repo, &["rev-parse", "main"]), g(&f.repo, &["rev-parse", "origin/main"]), "fixture: local main is behind");
+    assert_eq!(resolve_base(&f.repo, &main, Some("main")).unwrap(), "origin/main", "--from main is not stale");
+    let cfg = WorktreeCfg { base: Some("main".into()), ..Default::default() };
+    assert_eq!(resolve_base(&f.repo, &cfg, None).unwrap(), "origin/main", "[worktree] base = \"main\" is not stale either");
+    // Explicit remote refs and commits are untouched.
+    assert_eq!(resolve_base(&f.repo, &main, Some("origin/main")).unwrap(), "origin/main");
+    // A local branch with no origin counterpart is used as named.
+    g(&f.repo, &["branch", "solo", "main"]);
+    assert_eq!(resolve_base(&f.repo, &main, Some("solo")).unwrap(), "solo");
+    // Local commits of its own: used as named, never silently dropped.
+    let wt = f.pdir.join("main");
+    fs::write(wt.join("mine.txt"), "mine\n").unwrap();
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "mine"]);
+    assert_eq!(resolve_base(&f.repo, &main, Some("main")).unwrap(), "main");
+}
+
+#[test]
 fn new_links_copies_runs_setup_and_stays_clean() {
     let mut f = fx("new");
     let main = f.pdir.join("main");

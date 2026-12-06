@@ -170,8 +170,22 @@ pub fn request_sweep(repo: &Path) {
     }
 }
 
+/// `git fetch` updates `origin/<name>`, never the local `<name>`, and in Setu's bare repos nothing
+/// else does either: `--from main` would branch from wherever local `main` stopped. When the local
+/// branch has nothing that `origin/<name>` lacks, use `origin/<name>` (all of it, and newer). A
+/// local branch with commits of its own, or with no `origin/<name>`, is used as named.
+fn prefer_remote(repo: &Path, name: String) -> Result<String> {
+    let has = |r: &str| git_probe(repo, &["show-ref", "--verify", "--quiet", r]);
+    let (local, remote) = (format!("refs/heads/{name}"), format!("refs/remotes/origin/{name}"));
+    if has(&local)? && has(&remote)? && git_probe(repo, &["merge-base", "--is-ancestor", &local, &remote])? {
+        return Ok(format!("origin/{name}"));
+    }
+    Ok(name)
+}
+
 /// Base for `new`: explicit `from`, else `[worktree] base`, else origin/staging if it exists,
-/// else origin/<default branch>. The result must resolve to a commit.
+/// else origin/<default branch>. The result must resolve to a commit. A local branch name that
+/// `origin/<name>` has moved past resolves to `origin/<name>` (see `prefer_remote`).
 pub fn resolve_base(repo: &Path, cfg: &WorktreeCfg, from: Option<&str>) -> Result<String> {
     let verify = |r: &str| git_probe(repo, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{r}^{{commit}}")]);
     let explicit = from.map(str::to_string).or_else(|| cfg.base.clone());
@@ -180,7 +194,7 @@ pub fn resolve_base(repo: &Path, cfg: &WorktreeCfg, from: Option<&str>) -> Resul
         if !verify(&b)? {
             bail!("base {b} does not resolve to a commit (did the fetch get it?)");
         }
-        return Ok(b);
+        return prefer_remote(repo, b);
     }
     if verify("refs/remotes/origin/staging")? {
         return Ok("origin/staging".into());
