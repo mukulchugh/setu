@@ -280,7 +280,16 @@ mod tests {
     impl Drop for Tmp {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(outside(&self.0));
         }
+    }
+
+    /// The directory a store's planted symlink points at: a sibling of that store, so tests
+    /// running in parallel never share or remove each other's.
+    fn outside(t: &Path) -> PathBuf {
+        let mut name = t.file_name().unwrap_or_default().to_os_string();
+        name.push("-outside");
+        t.with_file_name(name)
     }
 
     const LOCK: &str = r#"{
@@ -339,9 +348,8 @@ mod tests {
         mk("zod@4.6.7@@@1_patch_hash=3788ee065d310efd");
         mk("fresh@1.0.0@@@1");
         fs::write(t.join("00000e5c40626918.npm"), "manifest").unwrap();
-        let outside = t.parent().unwrap().join(format!("setu-prune-outside-{}", std::process::id()));
-        fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, t.join("evil@1.0.0@@@1")).unwrap();
+        fs::create_dir_all(outside(t)).unwrap();
+        std::os::unix::fs::symlink(outside(t), t.join("evil@1.0.0@@@1")).unwrap();
         // Age everything but fresh@1.0.0.
         for rel in ["accepts@2.0.0@@@1", "accepts@1.3.8@@@1", "@ai-sdk/anthropic@4.0.96@@@1", "zod@4.6.7@@@1_patch_hash=3788ee065d310efd"] {
             let p = std::ffi::CString::new(t.join(rel).as_os_str().as_encoded_bytes()).unwrap();
@@ -369,8 +377,7 @@ mod tests {
         assert!(t.0.join("accepts/2.0.0@@@1").exists(), "the used version's link stays");
         assert!(!t.0.join("@ai-sdk/anthropic").exists(), "an emptied index directory goes too");
         assert!(t.0.join("@ai-sdk").is_dir() && t.0.join("00000e5c40626918.npm").is_file() && t.0.join("fresh@1.0.0@@@1").is_dir());
-        assert!(t.0.parent().unwrap().join(format!("setu-prune-outside-{}", std::process::id())).is_dir(), "nothing behind a symlink is touched");
-        let _ = fs::remove_dir_all(t.0.parent().unwrap().join(format!("setu-prune-outside-{}", std::process::id())));
+        assert!(outside(&t.0).is_dir(), "nothing behind a symlink is touched");
     }
 
     #[test]
@@ -393,9 +400,6 @@ mod tests {
         let a2 = apply(&t2.0, &p2, &bun_lock_packages(LOCK), now, MIN_AGE_SECS, &|| Some("pid 1 is running `bun install`".into()));
         assert_eq!((a2.removed, a2.stopped.as_deref()), (0, Some("pid 1 is running `bun install`")));
         assert!(t2.0.join("accepts@1.3.8@@@1").is_dir());
-        for d in [&t.0, &t2.0] {
-            let _ = fs::remove_dir_all(d.parent().unwrap().join(format!("setu-prune-outside-{}", std::process::id())));
-        }
     }
 
     /// Read-only preview against a real Bun cache and real worktrees:
