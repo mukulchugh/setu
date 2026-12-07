@@ -104,7 +104,7 @@ impl Daemon {
             Ok(json!({
                 "id": (!plan.entries.is_empty()).then(|| plan.id.clone()),
                 "created": plan.created,
-                "expires": plan.created + autoremove::PLAN_KEEP_SECS,
+                "expires": plan.created + crate::settings::removal_plan_keep_secs(),
                 "entries": plan.entries,
                 "decisions": decisions,
                 "unmanaged": unmanaged,
@@ -128,7 +128,7 @@ impl Daemon {
             bail!("plan {id} is not the current plan ({}); run `setu autoremove --plan` again and apply the id it prints", plan.id);
         }
         let now = crate::disk::now_secs();
-        if now.saturating_sub(plan.created) > autoremove::PLAN_KEEP_SECS {
+        if now.saturating_sub(plan.created) > crate::settings::removal_plan_keep_secs() {
             autoremove::save_plan(&self.db, None)?;
             bail!("plan {id} is older than a day; run `setu autoremove --plan` again");
         }

@@ -97,19 +97,19 @@ pub fn collect_facts_offline(wt: &Path, ctx: FactCtx) -> GuardInput {
 
 /// `collect_facts`, optionally without the network fetch (a re-check right before deleting).
 pub(super) fn collect_facts_opt(wt: &Path, ctx: FactCtx, fetch: bool) -> GuardInput {
-    let dirty = match git(wt, &["status", "--porcelain", "--untracked-files=all"], GIT_SLOW) {
+    let dirty = match git(wt, &["status", "--porcelain", "--untracked-files=all"], crate::settings::git_timeout()) {
         Ok(o) => Fact::Known(o.text().lines().map(|l| l.to_string()).collect()),
         Err(e) => Fact::Unknown(e.to_string()),
     };
     let fetch = if !fetch {
         Fact::Known(())
     } else {
-        match git(wt, &["fetch", "--all", "--prune", "--quiet"], GIT_SLOW) {
+        match git(wt, &["fetch", "--all", "--prune", "--quiet"], crate::settings::git_timeout()) {
             Ok(_) => Fact::Known(()),
             Err(e) => Fact::Unknown(e.to_string()),
         }
     };
-    let unpushed = match git(wt, &["log", "--format=%h %s", "--max-count=200", "HEAD", "--not", "--remotes", "--"], GIT_QUICK) {
+    let unpushed = match git(wt, &["log", "--format=%h %s", "--max-count=200", "HEAD", "--not", "--remotes", "--"], crate::settings::git_quick_timeout()) {
         Ok(o) => Fact::Known(o.text().lines().map(|l| l.to_string()).collect()),
         Err(e) => Fact::Unknown(e.to_string()),
     };

@@ -7,7 +7,7 @@ use super::*;
 /// declared path are expanded; other ignored directories are taken whole. Paths are relative.
 pub fn irreplaceable(wt: &Path, declared: &[DiskItem]) -> Result<Vec<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
-    let out = git(wt, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], GIT_SLOW).map_err(|e| anyhow!("listing ignored files: {e}"))?;
+    let out = git(wt, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], crate::settings::git_timeout()).map_err(|e| anyhow!("listing ignored files: {e}"))?;
     let tree = presets::Tree::default();
     let declared_abs: Vec<PathBuf> = declared.iter().flat_map(|i| tree.item_paths(wt, i)).collect();
     let mut result = Vec::new();
@@ -87,7 +87,7 @@ pub fn write_archive(wt: &Path, rels: &[PathBuf], dest: &Path) -> Result<()> {
         f.sync_all()?;
         let mut cmd = Command::new("tar");
         cmd.arg("-cf").arg(&tmp).arg("-C").arg(wt).arg("--null").arg("-T").arg(&list);
-        exec(cmd, TAR_TIMEOUT).map_err(|e| anyhow!("tar: {e}"))?;
+        exec(cmd, crate::settings::archive_timeout()).map_err(|e| anyhow!("tar: {e}"))?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         std::fs::rename(&tmp, dest)?;
         Ok(())
@@ -137,7 +137,7 @@ pub(super) fn scan(path: &Path, bytes: &mut u64, newest: &mut std::time::SystemT
 pub(super) fn tar_members(archive: &Path) -> Option<BTreeSet<String>> {
     let mut cmd = Command::new("tar");
     cmd.arg("-tf").arg(archive);
-    let out = exec(cmd, TAR_TIMEOUT).ok()?;
+    let out = exec(cmd, crate::settings::archive_timeout()).ok()?;
     Some(out.text().lines().map(|l| l.trim_end_matches('/').to_string()).collect())
 }
 
@@ -160,7 +160,7 @@ pub(super) fn make_archive(ctx: &RmCtx, rec: &mut OpRecord) -> Result<()> {
     for r in &rels {
         scan(&ctx.worktree.join(r), &mut bytes, &mut newest);
     }
-    let cap = ctx.archive_cap.unwrap_or(ARCHIVE_MAX_BYTES);
+    let cap = ctx.archive_cap.unwrap_or(crate::settings::archive_max());
     if bytes > cap {
         return Err(Refused(vec![Reason {
             code: "archive-size",

@@ -26,10 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Archives older than this are deleted by the sweep.
-pub const ARCHIVE_KEEP_SECS: u64 = 30 * 86_400;
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
-const GIT_QUICK: Duration = Duration::from_secs(30);
 const GIT_FETCH: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------- policy
@@ -333,7 +330,7 @@ fn head_time(main: &Path, branch: &str) -> Option<i64> {
     if branch.starts_with('-') {
         return None;
     }
-    git(main, &["log", "-1", "--format=%ct", &format!("refs/heads/{branch}"), "--"], GIT_QUICK).ok()?.text().trim().parse().ok()
+    git(main, &["log", "-1", "--format=%ct", &format!("refs/heads/{branch}"), "--"], crate::settings::git_quick_timeout()).ok()?.text().trim().parse().ok()
 }
 
 /// `2026-12-05T10:12:49Z` (what GitHub returns) to unix seconds. None for any other shape.
@@ -369,7 +366,7 @@ fn gh_says_merged(out: &str, local_head: &str, base_branch: &str, origin_owner: 
 
 /// `owner` of a GitHub-style origin URL (`git@github.com:owner/repo.git`, `https://github.com/owner/repo`).
 fn origin_owner(repo: &Path) -> Option<String> {
-    origin_owner_from(git(repo, &["remote", "get-url", "origin"], GIT_QUICK).ok()?.text().trim())
+    origin_owner_from(git(repo, &["remote", "get-url", "origin"], crate::settings::git_quick_timeout()).ok()?.text().trim())
 }
 
 fn origin_owner_from(url: &str) -> Option<String> {
@@ -389,22 +386,22 @@ enum Merged {
 }
 
 fn git_cfg(repo: &Path, key: &str) -> Option<String> {
-    git(repo, &["config", "--local", "--get", key], GIT_QUICK).ok().map(|o| o.text().trim().to_string()).filter(|v| !v.is_empty())
+    git(repo, &["config", "--local", "--get", key], crate::settings::git_quick_timeout()).ok().map(|o| o.text().trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// Offline proof that `head` is already in `base`: reachable ("ancestor"), or merging it changes
 /// nothing (`merge-tree`: squash merges), or every commit has an equivalent patch there (`cherry`:
 /// rebase merges). Any failure or doubt is `None`.
 fn merged_offline(worktree: &Path, head: &str, base: &str) -> Option<&'static str> {
-    if git(worktree, &["merge-base", "--is-ancestor", head, base], GIT_QUICK).is_ok() {
+    if git(worktree, &["merge-base", "--is-ancestor", head, base], crate::settings::git_quick_timeout()).is_ok() {
         return Some("ancestor");
     }
-    if let (Ok(m), Ok(t)) = (git(worktree, &["merge-tree", "--write-tree", base, head], GIT_QUICK), git(worktree, &["rev-parse", &format!("{base}^{{tree}}")], GIT_QUICK)) {
+    if let (Ok(m), Ok(t)) = (git(worktree, &["merge-tree", "--write-tree", base, head], crate::settings::git_quick_timeout()), git(worktree, &["rev-parse", &format!("{base}^{{tree}}")], crate::settings::git_quick_timeout())) {
         if m.text().lines().next().map(str::trim) == Some(t.text().trim()) {
             return Some("merge-tree: merging it would change nothing");
         }
     }
-    if let Ok(c) = git(worktree, &["cherry", base, head], GIT_QUICK) {
+    if let Ok(c) = git(worktree, &["cherry", base, head], crate::settings::git_quick_timeout()) {
         let t = c.text();
         let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
         if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
@@ -419,7 +416,7 @@ fn merged_offline(worktree: &Path, head: &str, base: &str) -> Option<&'static st
 /// then remembered in the repo config (review B22: a dry run must not write git config).
 #[allow(clippy::too_many_arguments)]
 fn merge_proof(worktree: &Path, repo: &Path, main_dir: &Path, wt_cfg: &WorktreeCfg, fetch_ok: bool, expected_head: Option<&str>, record_pushed: bool, gh: &dyn Fn(&Path, &str) -> std::result::Result<String, String>) -> Merged {
-    let Some(head) = git(worktree, &["rev-parse", "HEAD"], GIT_QUICK).ok().map(|o| o.text().trim().to_string()).filter(|h| !h.is_empty()) else { return Merged::No };
+    let Some(head) = git(worktree, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()).ok().map(|o| o.text().trim().to_string()).filter(|h| !h.is_empty()) else { return Merged::No };
     // The proof is for exactly the tip the removal was planned for.
     if expected_head.is_some_and(|h| h != head) {
         return Merged::No;
@@ -428,13 +425,13 @@ fn merge_proof(worktree: &Path, repo: &Path, main_dir: &Path, wt_cfg: &WorktreeC
     // remote: the merged branches are pushed, so the tree holds no work of its own. Needs a fresh
     // fetch, like every other proof.
     if fetch_ok && worktree::path_matches(&wt_cfg.scratch, worktree) {
-        if let Ok(o) = git(worktree, &["log", "--no-merges", "--format=%h", "--max-count=1", "HEAD", "--not", "--remotes", "--"], GIT_QUICK) {
+        if let Ok(o) = git(worktree, &["log", "--no-merges", "--format=%h", "--max-count=1", "HEAD", "--not", "--remotes", "--"], crate::settings::git_quick_timeout()) {
             if o.text().trim().is_empty() {
                 return Merged::Yes("scratch: every commit of its own is a merge");
             }
         }
     }
-    let branch = match git(worktree, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) {
+    let branch = match git(worktree, &["symbolic-ref", "--short", "-q", "HEAD"], crate::settings::git_quick_timeout()) {
         Ok(o) => o.text().trim().to_string(),
         Err(_) => return Merged::No,
     };
@@ -444,9 +441,9 @@ fn merge_proof(worktree: &Path, repo: &Path, main_dir: &Path, wt_cfg: &WorktreeC
     // "Was pushed" must survive GitHub deleting the branch on merge (a pruning fetch then drops
     // origin/<branch>), so it is remembered in the repo config once seen, and an upstream setting counts too.
     let (pushed_key, fork_key) = (format!("branch.{branch}.setu-pushed"), format!("branch.{branch}.setu-fork"));
-    let seen_now = git(worktree, &["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{branch}")], GIT_QUICK).is_ok();
+    let seen_now = git(worktree, &["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{branch}")], crate::settings::git_quick_timeout()).is_ok();
     if record_pushed && seen_now && git_cfg(repo, &pushed_key).is_none() {
-        let _ = git(repo, &["config", "--local", &pushed_key, "true"], GIT_QUICK);
+        let _ = git(repo, &["config", "--local", &pushed_key, "true"], crate::settings::git_quick_timeout());
     }
     let pushed = seen_now || git_cfg(repo, &pushed_key).is_some() || (git_cfg(repo, &format!("branch.{branch}.remote")).is_some() && git_cfg(repo, &format!("branch.{branch}.merge")).is_some());
     // A branch still at its fork point has nothing of its own to be "merged".
@@ -738,7 +735,7 @@ pub fn prune_archives(root: &Path, now: u64) -> Vec<PathBuf> {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Some(ts) = name.strip_suffix(".tar") else { continue };
                 let Some(at) = parse_compact_ts(ts) else { continue };
-                if !e.file_type().is_ok_and(|t| t.is_file()) || now.saturating_sub(at) <= ARCHIVE_KEEP_SECS {
+                if !e.file_type().is_ok_and(|t| t.is_file()) || now.saturating_sub(at) <= crate::settings::archive_keep_secs() {
                     continue;
                 }
                 if std::fs::remove_file(&path).is_ok() {
@@ -754,8 +751,6 @@ pub fn prune_archives(root: &Path, now: u64) -> Vec<PathBuf> {
 
 // ---------------------------------------------------------------- approved removal
 
-/// A plan is applied within this long of being made, or not at all.
-pub const PLAN_KEEP_SECS: u64 = 86_400;
 const PLAN_META_KEY: &str = "autoremove_plan";
 
 /// One worktree a plan proposes to remove, pinned to what was evaluated.
@@ -809,7 +804,7 @@ fn plan_id(now: u64, entries: &[PlanEntry]) -> String {
 }
 
 fn head_of(wt: &Path) -> Option<String> {
-    git(wt, &["rev-parse", "HEAD"], GIT_QUICK).ok().map(|o| o.text().trim().to_string()).filter(|h| !h.is_empty())
+    git(wt, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()).ok().map(|o| o.text().trim().to_string()).filter(|h| !h.is_empty())
 }
 
 /// Evaluate every item with the normal policy but no grace period, and propose the eligible ones.
@@ -884,7 +879,7 @@ pub fn unmanaged(cfgs: &[ProjectConfig], registered: &BTreeSet<PathBuf>) -> Vec<
     let known: BTreeSet<PathBuf> = registered.iter().map(|p| canon(p)).collect();
     let mut out = Vec::new();
     for cfg in cfgs {
-        let Ok(o) = git(&cfg.repo, &["worktree", "list", "--porcelain"], GIT_QUICK) else { continue };
+        let Ok(o) = git(&cfg.repo, &["worktree", "list", "--porcelain"], crate::settings::git_quick_timeout()) else { continue };
         for block in o.text().split("\n\n") {
             let mut lines = block.lines();
             let Some(path) = lines.next().and_then(|l| l.strip_prefix("worktree ")) else { continue };
@@ -1725,10 +1720,10 @@ mod tests {
         use std::time::{Duration, Instant};
         let Some(repo) = std::env::var_os("SETU_EVAL_BENCH").map(PathBuf::from) else { return };
         let n: usize = std::env::var("SETU_EVAL_N").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        let list = git(&repo, &["worktree", "list", "--porcelain"], GIT_QUICK).unwrap().text();
+        let list = git(&repo, &["worktree", "list", "--porcelain"], crate::settings::git_quick_timeout()).unwrap().text();
         // The newest worktrees (by HEAD commit time): the ones a real sweep asks GitHub about.
         let mut wts: Vec<(i64, PathBuf)> = list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).filter(|p| p.is_dir() && p.join(".git").is_file())
-            .map(|p| (git(&p, &["log", "-1", "--format=%ct"], GIT_QUICK).ok().and_then(|o| o.text().trim().parse().ok()).unwrap_or(0), p)).collect();
+            .map(|p| (git(&p, &["log", "-1", "--format=%ct"], crate::settings::git_quick_timeout()).ok().and_then(|o| o.text().trim().parse().ok()).unwrap_or(0), p)).collect();
         wts.sort_by_key(|w| std::cmp::Reverse(w.0));
         let wts: Vec<PathBuf> = wts.into_iter().take(n).map(|(_, p)| p).collect();
         let main = wts.first().cloned().unwrap();
@@ -1740,16 +1735,16 @@ mod tests {
             let _ = git(wt, &["status", "--porcelain", "--untracked-files=all"], Duration::from_secs(120));
             t[0] += s.elapsed();
             let s = Instant::now();
-            let _ = git(wt, &["log", "--format=%h %s", "--max-count=200", "HEAD", "--not", "--remotes", "--"], GIT_QUICK);
+            let _ = git(wt, &["log", "--format=%h %s", "--max-count=200", "HEAD", "--not", "--remotes", "--"], crate::settings::git_quick_timeout());
             t[1] += s.elapsed();
             let s = Instant::now();
             let _ = crate::procinfo::checked_pids_with_cwd_under(wt);
             t[2] += s.elapsed();
-            let head = git(wt, &["rev-parse", "HEAD"], GIT_QUICK).map(|o| o.text().trim().to_string()).unwrap_or_default();
+            let head = git(wt, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()).map(|o| o.text().trim().to_string()).unwrap_or_default();
             let s = Instant::now();
             let _ = merged_offline(wt, &head, "origin/staging");
             t[3] += s.elapsed();
-            if let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) {
+            if let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], crate::settings::git_quick_timeout()) {
                 let s = Instant::now();
                 let _ = real_gh(&main, b.text().trim());
                 t[4] += s.elapsed();
@@ -1761,9 +1756,9 @@ mod tests {
         let s = Instant::now();
         let (mut agree, mut merged) = (0, 0);
         for wt in &wts {
-            let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) else { continue };
+            let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], crate::settings::git_quick_timeout()) else { continue };
             let b = b.text().trim().to_string();
-            let head = git(wt, &["rev-parse", "HEAD"], GIT_QUICK).map(|o| o.text().trim().to_string()).unwrap_or_default();
+            let head = git(wt, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()).map(|o| o.text().trim().to_string()).unwrap_or_default();
             let owner = origin_owner(&repo);
             let batched = prs.lookup(&main, &b).map(|o| gh_says_merged(&o, &head, "staging", owner.as_deref()));
             let single = real_gh(&main, &b).map(|o| gh_says_merged(&o, &head, "staging", owner.as_deref()));
@@ -1775,7 +1770,7 @@ mod tests {
         let prs = MergedPrs::new(&real_gh_merged, &real_gh);
         let s = Instant::now();
         for wt in &wts {
-            if let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK) {
+            if let Ok(b) = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], crate::settings::git_quick_timeout()) {
                 let _ = prs.lookup(&main, b.text().trim());
             }
         }

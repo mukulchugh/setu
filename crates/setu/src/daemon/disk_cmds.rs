@@ -163,7 +163,7 @@ impl Daemon {
                 bail!("no bun.lock in any of {} worktrees, so nothing shows which versions are in use", worktrees.len());
             }
             let now = disk::now_secs();
-            let plan = store_prune::plan(store_prune::bun_entries(&root)?, &in_use, now, store_prune::MIN_AGE_SECS);
+            let plan = store_prune::plan(store_prune::bun_entries(&root)?, &in_use, now, crate::settings::store_min_age_secs());
             let (logical, private) = plan.remove.iter().fold((0u64, 0u64), |(l, p), e| {
                 let s = disk_measure::measure(&e.dir);
                 (l + s.logical, p + s.private)
@@ -171,7 +171,7 @@ impl Daemon {
             let summary = json!({
                 "store": name, "path": root, "worktrees": worktrees.len(), "lockfiles": lockfiles,
                 "remove": plan.remove.len(), "kept_in_use": plan.kept_in_use, "kept_recent": plan.kept_recent,
-                "min_age_days": store_prune::MIN_AGE_SECS / 86_400, "logical": logical, "private": private,
+                "min_age_days": crate::settings::store_min_age_secs() / 86_400, "logical": logical, "private": private,
                 "sample": plan.remove.iter().take(20).map(|e| e.package.clone()).collect::<Vec<_>>(),
             });
             if !apply {
@@ -180,7 +180,7 @@ impl Daemon {
             // Lockfiles are read again right before removing; `apply` re-checks each entry.
             let (fresh, _) = store_prune::in_use(&worktrees).map_err(|e| anyhow!("{e}; nothing was removed"))?;
             let before = disk::free_bytes(&root);
-            let done = store_prune::apply(&root, &plan, &fresh, now, store_prune::MIN_AGE_SECS, &store_prune::bun_busy);
+            let done = store_prune::apply(&root, &plan, &fresh, now, crate::settings::store_min_age_secs(), &store_prune::bun_busy);
             let freed = disk::free_bytes(&root) as i64 - before as i64;
             worktree::audit(&actor, None, "disk-prune", &name, json!({ "removed": done.removed, "kept": done.kept.len(), "stopped": done.stopped, "freed_bytes": freed, "planned": plan.remove.len() }));
             let kept: Vec<Value> = done.kept.iter().take(20).map(|(p, why)| json!({ "path": p, "reason": why })).collect();

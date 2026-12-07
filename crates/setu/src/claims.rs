@@ -9,10 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::db::{params, Conn, Db, Row};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A claim bound to a live pid whose heartbeat is older than this is stale (a backstop: the pid check is the real test).
-pub const TTL_SECS: u64 = 2 * 60 * 60;
-/// A claim with no pid cannot be checked for liveness, so only a short heartbeat keeps it alive.
-pub const PIDLESS_TTL_SECS: u64 = 15 * 60;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
@@ -104,7 +100,7 @@ pub fn start_unknown(c: &Claim) -> bool {
 
 /// Stale: the holder's process is gone (or is a different incarnation), or the heartbeat is too old.
 pub fn is_stale(c: &Claim, now: u64) -> bool {
-    let ttl = if c.pid.is_none() { PIDLESS_TTL_SECS } else { TTL_SECS };
+    let ttl = if c.pid.is_none() { crate::settings::claim_ttl_without_pid_secs() } else { crate::settings::claim_ttl_secs() };
     if now.saturating_sub(c.heartbeat) > ttl {
         return true;
     }
@@ -302,16 +298,16 @@ mod tests {
         let (d, dir) = temp_db("claims-ttl");
         let t = now();
         claim(&d, "p/r", "agent-a", None, t).unwrap();
-        assert!(live_holder(&d, "p/r", t + PIDLESS_TTL_SECS).is_some(), "exactly at the TTL is still live");
-        assert!(live_holder(&d, "p/r", t + PIDLESS_TTL_SECS + 1).is_none(), "a pidless claim goes stale after the short TTL");
+        assert!(live_holder(&d, "p/r", t + crate::settings::claim_ttl_without_pid_secs()).is_some(), "exactly at the TTL is still live");
+        assert!(live_holder(&d, "p/r", t + crate::settings::claim_ttl_without_pid_secs() + 1).is_none(), "a pidless claim goes stale after the short TTL");
         // heartbeat resets the clock
         heartbeat(&d, "p/r", "agent-a", t + 100).unwrap();
-        assert!(live_holder(&d, "p/r", t + PIDLESS_TTL_SECS + 50).is_some());
+        assert!(live_holder(&d, "p/r", t + crate::settings::claim_ttl_without_pid_secs() + 50).is_some());
         // takeover after TTL
-        let (_, o) = claim(&d, "p/r", "agent-b", None, t + 100 + PIDLESS_TTL_SECS + 1).unwrap();
+        let (_, o) = claim(&d, "p/r", "agent-b", None, t + 100 + crate::settings::claim_ttl_without_pid_secs() + 1).unwrap();
         assert!(matches!(o, Outcome::TookOver { .. }));
         // a stale claim can be released by anyone
-        assert!(release(&d, "p/r", Some("zzz"), t + 100 + 2 * PIDLESS_TTL_SECS + 5).unwrap().is_some());
+        assert!(release(&d, "p/r", Some("zzz"), t + 100 + 2 * crate::settings::claim_ttl_without_pid_secs() + 5).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -319,9 +315,9 @@ mod tests {
     fn a_pid_bound_claim_keeps_the_long_backstop_ttl() {
         let t = now();
         let c = Claim { run: "p/r".into(), holder: "a".into(), pid: Some(me()), start_time: procinfo::start_time(me()), created: t, heartbeat: t };
-        assert!(!is_stale(&c, t + PIDLESS_TTL_SECS + 60), "a live pid is not stale after 15 minutes");
-        assert!(!is_stale(&c, t + TTL_SECS));
-        assert!(is_stale(&c, t + TTL_SECS + 1));
+        assert!(!is_stale(&c, t + crate::settings::claim_ttl_without_pid_secs() + 60), "a live pid is not stale after 15 minutes");
+        assert!(!is_stale(&c, t + crate::settings::claim_ttl_secs()));
+        assert!(is_stale(&c, t + crate::settings::claim_ttl_secs() + 1));
     }
 
     #[test]

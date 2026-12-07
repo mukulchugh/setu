@@ -38,12 +38,6 @@ mod tests;
 #[allow(unused_imports)]
 use self::{spec::*, lifecycle::*, env_cmds::*, logs::*, disk_cmds::*, worktrees::*, autoremove_cmds::*};
 
-const STOP_GRACE: Duration = Duration::from_secs(5);
-/// First compile of a large Next app can take minutes.
-const START_TIMEOUT: Duration = Duration::from_secs(300);
-const SWEEP_EVERY: Duration = Duration::from_secs(10);
-const LOG_MAX_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_LOG_LINES: usize = 500;
 /// Only this much of a log file's end is read for `logs`.
 const LOG_TAIL_BYTES: u64 = 512 * 1024;
 const LOG_FOLLOW_BYTES: usize = 256 * 1024;
@@ -181,9 +175,6 @@ impl Inner {
     }
 }
 
-/// Most dependency installs that run at the same time.
-const MAX_CONCURRENT_INSTALLS: usize = 2;
-
 impl Daemon {
     pub fn new(exits: ExitTx) -> Result<Arc<Self>> {
         let configs = config::load_all()?;
@@ -212,7 +203,7 @@ impl Daemon {
             exits,
             ar_lock: Mutex::new(()),
             life: Mutex::new(HashMap::new()),
-            install_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INSTALLS)),
+            install_slots: Arc::new(tokio::sync::Semaphore::new(crate::settings::installs_at_once())),
             store_sizes: Arc::default(),
             #[cfg(test)]
             fail_persist: std::sync::atomic::AtomicBool::new(false),
@@ -390,7 +381,7 @@ impl Daemon {
                 self.activity.touch(&rec.spec.id);
                 continue;
             }
-            let res = supervisor::stop_procs(&rec.procs, STOP_GRACE).await;
+            let res = supervisor::stop_procs(&rec.procs, crate::settings::stop_grace()).await;
             // Processes that could not be stopped stay recorded, so a later stop can retry (review #9).
             let left = retained_after_stop(&rec.procs, res.is_err(), &supervisor::unresolved);
             self.set(&k, |r| {
@@ -617,7 +608,7 @@ impl Daemon {
         }
     }
 
-    /// Every SWEEP_EVERY: idle stop, crash detection for adopted procs, log rotation.
+    /// Every `runs.check_every` (10 s by default): idle stop, crash detection for adopted procs, log rotation.
     pub async fn sweep(self: &Arc<Self>) {
         self.record_request_times();
         // Runs whose own dev server is already up outside Setu show as running (external).
@@ -626,7 +617,7 @@ impl Daemon {
         let runs: Vec<(String, RunRecord)> = self.lock().state.runs.iter().map(|(k, r)| (k.clone(), r.clone())).collect();
         for (k, r) in runs {
             for p in &r.spec.procs {
-                let _ = supervisor::rotate_log(&p.log_path, LOG_MAX_BYTES);
+                let _ = supervisor::rotate_log(&p.log_path, crate::settings::log_max());
             }
             if r.status != RunStatus::Running {
                 continue;
@@ -649,7 +640,7 @@ impl Daemon {
                     // Remaining v1 sidecar groups are stopped with the same re-proof as Down.
                     let mut stuck = false;
                     for p in r.procs.iter().filter(|p| p.name == supervisor::EXTERNAL_SIDECAR) {
-                        if supervisor::stop_external(p, &r.spec.worktree, r.spec.web_port.unwrap_or(0), STOP_GRACE).await.is_err() {
+                        if supervisor::stop_external(p, &r.spec.worktree, r.spec.web_port.unwrap_or(0), crate::settings::stop_grace()).await.is_err() {
                             stuck = true;
                         }
                     }
@@ -1235,13 +1226,31 @@ pub async fn run() -> Result<i32> {
     let mut exit_code = 0;
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut tick = tokio::time::interval(SWEEP_EVERY);
-    // Hourly: clean regenerable items of stopped, Setu-managed runs past their policy.
-    let mut disk_tick = tokio::time::interval(Duration::from_secs(3600));
+    // The three periods are settings: each loop turn re-reads them and restarts a timer whose
+    // period changed, counting from now.
+    let mut sweep_every = crate::settings::check_every();
+    let mut tick = tokio::time::interval(sweep_every);
+    // Hourly by default: clean regenerable items of stopped, Setu-managed runs past their policy.
+    let mut disk_every = crate::settings::disk_clean_every();
+    let mut disk_tick = tokio::time::interval(disk_every);
     let hourly_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Hourly, and not at startup: opt-in auto-removal of merged or long-idle worktrees.
-    let mut ar_tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(3600), Duration::from_secs(3600));
+    // Hourly by default, and not at startup: opt-in auto-removal of merged or long-idle worktrees.
+    let mut ar_every = crate::settings::auto_remove_every();
+    let mut ar_tick = tokio::time::interval_at(tokio::time::Instant::now() + ar_every, ar_every);
     loop {
+        let (want_sweep, want_disk, want_ar) = (crate::settings::check_every(), crate::settings::disk_clean_every(), crate::settings::auto_remove_every());
+        if want_sweep != sweep_every {
+            sweep_every = want_sweep;
+            tick = tokio::time::interval(sweep_every);
+        }
+        if want_disk != disk_every {
+            disk_every = want_disk;
+            disk_tick = tokio::time::interval_at(tokio::time::Instant::now() + disk_every, disk_every);
+        }
+        if want_ar != ar_every {
+            ar_every = want_ar;
+            ar_tick = tokio::time::interval_at(tokio::time::Instant::now() + ar_every, ar_every);
+        }
         tokio::select! {
             _ = tick.tick() => daemon.sweep().await,
             _ = disk_tick.tick() => {

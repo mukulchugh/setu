@@ -24,7 +24,6 @@ const CONNECT_RETRY: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const CONNECT_RETRY: Duration = Duration::from_millis(600);
 const RETRY_STEP: Duration = Duration::from_millis(250);
-const START_WAIT: Duration = Duration::from_secs(60);
 
 struct State {
     routes: Arc<dyn Routes>,
@@ -297,7 +296,7 @@ async fn handle(
         );
     }
 
-    let deadline = tokio::time::Instant::now() + START_WAIT;
+    let deadline = tokio::time::Instant::now() + crate::settings::server_wait();
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(RETRY_STEP).await;
         match st.routes.lookup(&host) {

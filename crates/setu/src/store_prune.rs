@@ -18,8 +18,6 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Entries written more recently than this are kept: something may have just installed them.
-pub const MIN_AGE_SECS: u64 = 7 * 86_400;
 
 /// How often (in removed entries) a running install is looked for again during `apply`.
 const BUSY_EVERY: usize = 25;
@@ -43,7 +41,7 @@ pub struct Plan {
     pub remove: Vec<Entry>,
     /// Versions some worktree's `bun.lock` names.
     pub kept_in_use: usize,
-    /// Versions written within `MIN_AGE_SECS`.
+    /// Versions written within `settings::store_min_age_secs`.
     pub kept_recent: usize,
 }
 
@@ -367,11 +365,11 @@ mod tests {
         let in_use = bun_lock_packages(LOCK);
         let entries = bun_entries(&t.0).unwrap();
         assert!(!entries.iter().any(|e| e.package.starts_with("evil")), "a symlinked directory is not an entry");
-        let p = plan(entries, &in_use, now, MIN_AGE_SECS);
+        let p = plan(entries, &in_use, now, crate::settings::store_min_age_secs());
         let names: Vec<&str> = p.remove.iter().map(|e| e.package.as_str()).collect();
         assert_eq!(names, vec!["@ai-sdk/anthropic@4.0.96", "accepts@1.3.8"]);
         assert_eq!((p.kept_in_use, p.kept_recent), (2, 1), "accepts@2.0.0 and the patched zod are in use; fresh is recent");
-        let a = apply(&t.0, &p, &in_use, now, MIN_AGE_SECS, &|| None);
+        let a = apply(&t.0, &p, &in_use, now, crate::settings::store_min_age_secs(), &|| None);
         assert_eq!((a.removed, a.kept.len(), a.stopped.as_deref()), (2, 0, None), "{a:?}");
         assert!(!t.0.join("accepts@1.3.8@@@1").exists() && fs::symlink_metadata(t.0.join("accepts/1.3.8@@@1")).is_err(), "directory and its link are gone");
         assert!(t.0.join("accepts/2.0.0@@@1").exists(), "the used version's link stays");
@@ -385,19 +383,19 @@ mod tests {
         let t = Tmp::new("recheck");
         let now = crate::disk::now_secs();
         store(&t.0, now - 30 * 86_400);
-        let p = plan(bun_entries(&t.0).unwrap(), &bun_lock_packages(LOCK), now, MIN_AGE_SECS);
+        let p = plan(bun_entries(&t.0).unwrap(), &bun_lock_packages(LOCK), now, crate::settings::store_min_age_secs());
         // A lockfile written since the plan names one of them: it stays.
         let mut later = bun_lock_packages(LOCK);
         later.insert("accepts@1.3.8".into());
-        let a = apply(&t.0, &p, &later, now, MIN_AGE_SECS, &|| None);
+        let a = apply(&t.0, &p, &later, now, crate::settings::store_min_age_secs(), &|| None);
         assert_eq!(a.removed, 1);
         assert_eq!(a.kept, vec![(t.0.join("accepts@1.3.8@@@1"), "a lockfile names it now".to_string())]);
         assert!(t.0.join("accepts@1.3.8@@@1").is_dir() && t.0.join("accepts/1.3.8@@@1").exists());
         // A running install stops it before anything is removed.
         let t2 = Tmp::new("busy");
         store(&t2.0, now - 30 * 86_400);
-        let p2 = plan(bun_entries(&t2.0).unwrap(), &bun_lock_packages(LOCK), now, MIN_AGE_SECS);
-        let a2 = apply(&t2.0, &p2, &bun_lock_packages(LOCK), now, MIN_AGE_SECS, &|| Some("pid 1 is running `bun install`".into()));
+        let p2 = plan(bun_entries(&t2.0).unwrap(), &bun_lock_packages(LOCK), now, crate::settings::store_min_age_secs());
+        let a2 = apply(&t2.0, &p2, &bun_lock_packages(LOCK), now, crate::settings::store_min_age_secs(), &|| Some("pid 1 is running `bun install`".into()));
         assert_eq!((a2.removed, a2.stopped.as_deref()), (0, Some("pid 1 is running `bun install`")));
         assert!(t2.0.join("accepts@1.3.8@@@1").is_dir());
     }
@@ -412,7 +410,7 @@ mod tests {
         let (set, files) = in_use(&worktrees).unwrap();
         let entries = bun_entries(&root.canonicalize().unwrap()).unwrap();
         let total = entries.len();
-        let p = plan(entries, &set, crate::disk::now_secs(), MIN_AGE_SECS);
+        let p = plan(entries, &set, crate::disk::now_secs(), crate::settings::store_min_age_secs());
         let (l, pr) = p.remove.iter().fold((0u64, 0u64), |(l, p), e| {
             let s = crate::disk_measure::measure(&e.dir);
             (l + s.logical, p + s.private)

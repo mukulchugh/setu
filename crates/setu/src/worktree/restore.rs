@@ -18,7 +18,7 @@ pub(super) fn extract_archive(archive: &Path, destination: &Path) -> Result<()> 
     if cfg!(target_os = "linux") { cmd.arg("-xf").arg(archive).arg("--skip-old-files"); }
     else { cmd.arg("-xkf").arg(archive); }
     cmd.arg("--no-same-owner").arg("-C").arg(destination);
-    exec(cmd, TAR_TIMEOUT).map(|_| ()).map_err(|e| anyhow!("restoring {}: {e}", archive.display()))
+    exec(cmd, crate::settings::archive_timeout()).map(|_| ()).map_err(|e| anyhow!("restoring {}: {e}", archive.display()))
 }
 
 /// Recreate a removed worktree from its kept branch and put the archived files back. Setup
@@ -47,27 +47,27 @@ pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) ->
         None => BTreeSet::new(),
     };
     let repo = cfg.repo.as_path();
-    let _ = git(repo, &["worktree", "prune"], GIT_QUICK);
+    let _ = git(repo, &["worktree", "prune"], crate::settings::git_quick_timeout());
     let path_s = path.to_string_lossy().into_owned();
     let mut warnings = Vec::new();
     match (&rec.branch, &rec.head) {
         (Some(b), _) => {
             valid_ref_arg("branch", b)?;
             if git_probe(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{b}")])? {
-                git(repo, &["worktree", "add", "--", &path_s, b], GIT_SLOW).map_err(|e| anyhow!("git worktree add: {e}"))?;
+                git(repo, &["worktree", "add", "--", &path_s, b], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
             } else if git_probe(repo, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/origin/{b}")])? {
-                git(repo, &["worktree", "add", "--track", "-b", b, "--", &path_s, &format!("origin/{b}")], GIT_SLOW).map_err(|e| anyhow!("git worktree add: {e}"))?;
+                git(repo, &["worktree", "add", "--track", "-b", b, "--", &path_s, &format!("origin/{b}")], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
             } else {
                 bail!("branch {b} no longer exists locally or on origin; nothing to restore from");
             }
         }
         (None, Some(h)) => {
             valid_ref_arg("commit", h)?;
-            git(repo, &["worktree", "add", "--detach", "--", &path_s, h], GIT_SLOW).map_err(|e| anyhow!("git worktree add: {e}"))?;
+            git(repo, &["worktree", "add", "--detach", "--", &path_s, h], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
         }
         (None, None) => bail!("the removal record has neither a branch nor a commit"),
     }
-    if let (Some(want), Ok(now)) = (&rec.head, git(&path, &["rev-parse", "HEAD"], GIT_QUICK)) {
+    if let (Some(want), Ok(now)) = (&rec.head, git(&path, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout())) {
         if now.text().trim() != want {
             warnings.push(format!("the branch moved since the removal: it was at {} and is now at {}", &want[..want.len().min(12)], &now.text().trim()[..now.text().trim().len().min(12)]));
         }

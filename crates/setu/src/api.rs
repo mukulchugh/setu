@@ -123,6 +123,16 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             blocking(d, move |d| d.env_list(&sc)).await
         }
         "env.summary" => blocking(d, |d| Ok(d.env_summary())).await,
+        // Settings (`settings.rs`) read and write config.toml. Agents may read them, never write:
+        // several guard deletion (claim expiry, archive limits and retention).
+        "settings.get" => tokio::task::spawn_blocking(|| crate::settings::describe(&crate::globalcfg::config_path())).await?,
+        "settings.set" => {
+            if actor(req) == "mcp" {
+                bail!("agents cannot change Setu's settings; ask the user to change them in Setu.app or config.toml");
+            }
+            let changes = req.get("changes").and_then(Value::as_object).cloned().ok_or_else(|| anyhow!("settings.set needs changes"))?;
+            tokio::task::spawn_blocking(move || crate::settings::apply(&crate::globalcfg::config_path(), &changes)).await?
+        }
         "env.effective" => {
             let run = s(req, "run").ok_or_else(|| anyhow!("env.effective needs a run"))?.to_string();
             blocking(d, move |d| d.env_effective(&run)).await

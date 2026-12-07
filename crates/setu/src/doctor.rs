@@ -30,6 +30,8 @@ pub struct DoctorInputs {
     pub proxy_port: u16,
     /// (state, detail) of the bundled Setu.app against the installed one; `None` when this build has no bundled app.
     pub setu_app: Option<(String, String)>,
+    /// Settings in config.toml that fell back to their default (`settings::Resolved::problems`).
+    pub settings_problems: Vec<crate::settings::Problem>,
 }
 
 const BUILTINS: &[&str] = &[
@@ -79,6 +81,13 @@ pub fn run(inp: DoctorInputs, sys: &dyn Sys) -> Vec<Check> {
         ok("launch agent", format!("{} loaded", setup::LABEL))
     } else {
         bad("launch agent", format!("{} not loaded", setup::LABEL), "setu setup")
+    });
+
+    out.push(if inp.settings_problems.is_empty() {
+        ok("settings", "every value in config.toml is valid")
+    } else {
+        let list: Vec<String> = inp.settings_problems.iter().map(|p| format!("{}: {}", p.key, p.why)).collect();
+        bad("settings", list.join("; "), format!("fix them in Setu.app > Settings, or in {}", crate::globalcfg::config_path().display()))
     });
 
     let captured = match (&inp.gcfg.path, inp.gcfg.path_captured_at) {
@@ -262,11 +271,23 @@ mod tests {
             proxy_binding: None,
             proxy_port: 7777,
             setu_app: None,
+            settings_problems: vec![],
         }
     }
 
     fn find<'a>(cs: &'a [Check], needle: &str) -> &'a Check {
         cs.iter().find(|c| c.name.contains(needle)).unwrap_or_else(|| panic!("no check {needle}: {cs:?}"))
+    }
+
+    #[test]
+    fn names_settings_that_fell_back() {
+        let mut i = inputs(None, vec![]);
+        let t: toml::Table = toml::from_str("[claims]\nttl = \"1m\"\n").unwrap();
+        i.settings_problems = crate::settings::resolve(&t).problems;
+        let cs = run(i, &FakeSys { resolving: vec![] });
+        let c = find(&cs, "settings");
+        assert!(!c.ok && c.detail.starts_with("claims.ttl: must be between 5m and 7d; using the default 2h"), "{c:?}");
+        assert!(c.fix.as_deref().is_some_and(|f| f.contains("Settings")));
     }
 
     #[test]

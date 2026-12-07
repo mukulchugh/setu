@@ -17,7 +17,8 @@ Research:
     - Secrets are entered in an NSAlert sheet with an NSSecureTextField.
     - An "Effective" toggle shows the merged env for a selected run.
   - **Disk:** `disk.report` runs when the page first opens and on "Measure". The daemon checks worktrees in parallel and runs one report at a time. The view lists items per worktree with their real size, whether each is cleanable, and why, plus a "Clean now" button that applies.
-  - **Settings:** the setup status, which runs `setu doctor` and shows the result, and a version line.
+  - **Config:** the setup status, which runs `setu doctor` and shows the result.
+  - **Settings (⌘,, also in the popover's More menu):** one tab per section of `settings.rs`'s table (General, Runs, Worktrees, Cleanup, Agents). The form is built from `settings.get`, so labels, defaults and ranges come from the daemon. Each change goes out alone as `settings.set` with only that key; the daemon re-reads the file, checks the value and writes it, so a concurrent `setu setup` is kept. Toggles apply at once, text fields on Return or when focus leaves; an empty field resets to the default. A change that needs a restart (the ports, installs at once) offers "Restart Setu" (`launchctl kickstart -k`). A daemon without `settings.get` shows "Update Setu".
 - **Low memory.** The window is released on close, so its GPU surfaces go. Polling is idle-aware: `ls` every 2 s while the popover or window is visible, every 10 s otherwise. Logs and env are fetched only while their view is visible.
 - **Packaging.** `scripts/bundle.sh` builds `Setu.app`:
   - `Contents/MacOS/setu-mac` and `Contents/Resources/bin/setu`;

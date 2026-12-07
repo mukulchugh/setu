@@ -3,6 +3,7 @@ import SwiftUI
 struct MenuView: View {
     @Environment(Store.self) private var store
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     private var rows: [Run] {
         store.runs.sorted { ($0.isUp ? 0 : 1, $0.run) < ($1.isUp ? 0 : 1, $1.run) }
@@ -90,6 +91,7 @@ struct MenuView: View {
                 Spacer()
                 Menu {
                     Button("Config", systemImage: "checklist") { store.pane = .setup; showWindow() }
+                    Button("Settings…", systemImage: "gearshape") { NSApp.activate(); openSettings() }
                     Divider()
                     Button("Quit", systemImage: "power") { NSApplication.shared.terminate(nil) }
                 } label: { Image(systemName: "ellipsis") }

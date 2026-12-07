@@ -202,13 +202,13 @@ impl Daemon {
                         }
                     };
                     if !pushed {
-                        let _ = supervisor::stop_procs(std::slice::from_ref(&rec), STOP_GRACE).await;
+                        let _ = supervisor::stop_procs(std::slice::from_ref(&rec), crate::settings::stop_grace()).await;
                         return self.cancel_start(k).await;
                     }
                     // The new process is only reported started once its ownership record is saved.
                     if let Err(e) = self.persist_durable().await {
                         let procs = self.lock().state.runs.get(k).map(|r| r.procs.clone()).unwrap_or_default();
-                        let _ = supervisor::stop_procs(&procs, STOP_GRACE).await;
+                        let _ = supervisor::stop_procs(&procs, crate::settings::stop_grace()).await;
                         self.set(k, |r| {
                             r.status = RunStatus::Crashed;
                             r.procs.clear();
@@ -219,7 +219,7 @@ impl Daemon {
                 }
                 Err(e) => {
                     let procs = self.lock().state.runs.get(k).map(|r| r.procs.clone()).unwrap_or_default();
-                    let _ = supervisor::stop_procs(&procs, STOP_GRACE).await;
+                    let _ = supervisor::stop_procs(&procs, crate::settings::stop_grace()).await;
                     self.set(k, |r| {
                         r.status = RunStatus::Crashed;
                         r.procs.clear();
@@ -235,7 +235,7 @@ impl Daemon {
         let generation: Vec<i32> = self.lock().state.runs.get(k).map(|r| r.procs.iter().map(|p| p.pid).collect()).unwrap_or_default();
         tokio::spawn(async move {
             let ready = match spec.web_port {
-                Some(p) => supervisor::wait_port(&spec.id, p, START_TIMEOUT).await,
+                Some(p) => supervisor::wait_port(&spec.id, p, crate::settings::start_timeout()).await,
                 None => true,
             };
             // A sidecar that exited meanwhile leaves `procs` (see `on_exit`), so the pid set may only have
@@ -260,7 +260,7 @@ impl Daemon {
         Ok(())
     }
 
-    /// Run the auto-install steps for `spec`'s worktree: at most `MAX_CONCURRENT_INSTALLS` at once
+    /// Run the auto-install steps for `spec`'s worktree: at most `settings::installs_at_once` at once
     /// daemon-wide (callers wait for a slot while their run shows as preparing). The output goes to
     /// the run's setup log; an error carries a redacted tail of it.
     pub(super) async fn run_auto_install(self: &Arc<Self>, k: &str, spec: &RunSpec, steps: Vec<model::SetupStep>) -> Result<()> {
@@ -304,7 +304,7 @@ impl Daemon {
     /// A stop arrived while start was spawning: stop what this start created and give way.
     pub(super) async fn cancel_start(self: &Arc<Self>, k: &str) -> Result<()> {
         let procs = self.lock().state.runs.get(k).map(|r| r.procs.clone()).unwrap_or_default();
-        let res = supervisor::stop_procs(&procs, STOP_GRACE).await;
+        let res = supervisor::stop_procs(&procs, crate::settings::stop_grace()).await;
         let left = retained_after_stop(&procs, res.is_err(), &supervisor::unresolved);
         self.set(k, |r| {
             r.status = RunStatus::Stopped;
@@ -342,12 +342,12 @@ impl Daemon {
         // A server Setu adopted but did not start is stopped only after its claim is proven again.
         let (ext, procs): (Vec<_>, Vec<_>) = procs.into_iter().partition(supervisor::is_external);
         let (ext_wt, ext_port) = self.lock().state.runs.get(k).map(|r| (r.spec.worktree.clone(), r.spec.web_port)).unwrap_or_default();
-        let mut result = supervisor::stop_procs(&procs, STOP_GRACE).await;
+        let mut result = supervisor::stop_procs(&procs, crate::settings::stop_grace()).await;
         let mut ext_left: Vec<crate::model::ProcRecord> = Vec::new();
         let mut ext_note: Option<String> = None;
         for e in &ext {
             let Some(port) = ext_port else { continue };
-            match supervisor::stop_external(e, &ext_wt, port, STOP_GRACE).await {
+            match supervisor::stop_external(e, &ext_wt, port, crate::settings::stop_grace()).await {
                 Ok(true) => {}
                 Ok(false) => ext_note = Some(format!("{} (pid {}, port {port}) no longer matches this worktree, so it was not signalled", e.name, e.pid)),
                 Err(er) => {
@@ -422,11 +422,11 @@ impl Daemon {
             }
         };
         if !pushed {
-            let _ = supervisor::stop_procs(std::slice::from_ref(&rec), STOP_GRACE).await;
+            let _ = supervisor::stop_procs(std::slice::from_ref(&rec), crate::settings::stop_grace()).await;
             bail!("{k} was stopped while {name} was starting");
         }
         if let Err(e) = self.persist_durable().await {
-            let _ = supervisor::stop_procs(std::slice::from_ref(&rec), STOP_GRACE).await;
+            let _ = supervisor::stop_procs(std::slice::from_ref(&rec), crate::settings::stop_grace()).await;
             self.set(k, |r| r.procs.retain(|p| p.pid != rec.pid));
             return Err(e.context(format!("could not save the process record for {name}; it was stopped")));
         }
@@ -456,7 +456,7 @@ impl Daemon {
             mine
         };
         self.persist();
-        let res = supervisor::stop_procs(&taken, STOP_GRACE).await;
+        let res = supervisor::stop_procs(&taken, crate::settings::stop_grace()).await;
         let left = retained_after_stop(&taken, res.is_err(), &supervisor::unresolved);
         if !left.is_empty() {
             self.set(k, |r| r.procs.extend(left.clone()));
