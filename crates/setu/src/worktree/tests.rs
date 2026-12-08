@@ -260,6 +260,9 @@ fn a_worktree_daemon_is_detached_and_runs_from_its_dependencies() {
 #[cfg(target_os = "macos")]
 #[test]
 fn rm_stops_the_worktrees_own_daemons() {
+    // Stopping a daemon writes a history event to the database under SETU_HOME: hold the shared
+    // sandbox so that write lands here, never in another test's home.
+    let _sb = crate::env::tests::sandbox();
     let f = fx("daemons");
     let o = new_wt(&f, "feat/d");
     let w = o.path.canonicalize().unwrap();

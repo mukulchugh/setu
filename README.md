@@ -381,6 +381,17 @@ Slots are locked files: the kernel releases a slot when its job exits or is kill
 
 Memory figures are physical footprint, the number Activity Monitor shows, not RSS. Each process counts once: in the agent session that started it, else in the git checkout it works in, else in its app.
 
+### Usage per worktree
+
+The daemon keeps a ledger of what every process you own costs, added up per worktree: CPU, memory, disk writes and energy. It reads each process every `[usage] sample_every` (default 5 s; about 10 ms of work for 600 processes) and keeps five-minute totals for `[usage] keep` (default 30 days). The current five minutes are held in memory, so a daemon restart loses at most that much.
+
+```bash
+setu top                 # the last few seconds, per worktree
+setu usage --since 24h   # CPU time, disk written and energy per worktree, from the ledger
+```
+
+A process belongs to the worktree its working directory is in, else to the worktree of its nearest ancestor that works in one, so a build that changes directory still counts for its worktree. Anything else is "no worktree". CPU of children too short to be sampled is recovered from their parent's children counters, and stays with the worktree they worked in as long as the chain was seen in at least one sample; a chain that starts and ends between two samples is booked to its surviving parent's worktree. Disk bytes and energy of such children are not recovered. Processes of other users (root daemons) are not readable and are not counted. Energy is macOS's per-process energy figure and is approximate. The same data is in the app's Usage pane and in the MCP tool `worktree_usage`. On Linux the ledger is empty for now.
+
 ## Command reference
 
 | Command | What it does |
@@ -400,6 +411,7 @@ Memory figures are physical footprint, the number Activity Monitor shows, not RS
 | `setu env …` | Env layers, see [Env](#env-and-secrets) |
 | `setu disk [--worktrees] [clean [--apply]]` | Disk report and cleaning |
 | `setu mem [--all] [--json]` | Memory per agent session, git checkout and app, see [Memory](#memory) |
+| `setu top [--json]` / `setu usage [--since 24h] [--json]` | CPU, memory, disk and energy per worktree, see [Usage per worktree](#usage-per-worktree) |
 | `setu heavy -- <cmd…>` / `setu heavy [--json]` | Run a heavy job in a machine-wide slot, or show the slots in use |
 | `setu recipes [ls\|show <name>]` | Recipes |
 | `setu history [run] [--kind …]` | Audit log of env, worktree, disk and auto-removal events (names only) |
@@ -466,6 +478,11 @@ daily_cap = 5
 [claims]
 ttl = "2h"                 # an agent's claim lapses without renewal
 ttl_without_pid = "15m"    # a claim with no process to watch
+
+[usage]
+enabled = true             # the per-worktree usage ledger
+sample_every = "5s"        # how often it reads every process
+keep = "30d"               # five-minute totals older than this are deleted
 
 [heavy]
 slots = 2                  # heavy jobs that may run at once (`setu heavy`)

@@ -125,6 +125,11 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
         "env.summary" => blocking(d, |d| Ok(d.env_summary())).await,
         // Settings (`settings.rs`) read and write config.toml. Agents may read them, never write:
         // several guard deletion (claim expiry, archive limits and retention).
+        "usage.live" => Ok(d.usage_live()),
+        "usage.summary" => {
+            let since = req.get("since_secs").and_then(Value::as_u64).unwrap_or(86_400);
+            d.usage_summary(crate::disk::now_secs().saturating_sub(since)).await
+        }
         "settings.get" => tokio::task::spawn_blocking(|| crate::settings::describe(&crate::globalcfg::config_path())).await?,
         "settings.set" => {
             if actor(req) == "mcp" {

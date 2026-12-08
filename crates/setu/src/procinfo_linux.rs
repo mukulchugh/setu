@@ -47,6 +47,11 @@ pub fn args(pid: i32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
 }
+/// The usage ledger reads Darwin's rusage counters; not collected on Linux yet.
+pub fn usage(_pid: i32) -> Option<super::Usage> {
+    None
+}
+
 pub fn footprint(pid: i32) -> Option<u64> {
     let s = stat(pid).filter(live)?;
     // Linux reports RSS, not Darwin's physical footprint. Shared pages can count more than once.

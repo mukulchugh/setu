@@ -34,6 +34,7 @@ struct MainWindow: View {
         } detail: {
             switch store.pane {
             case .runs: RunsView()
+            case .usage: UsageView()
             case .env: EnvView()
             case .disk: DiskView()
             case .setup: SetupView()
@@ -51,6 +52,7 @@ struct MainWindow: View {
     private func badge(_ p: Pane) -> Int {
         switch p {
         case .runs: store.upCount
+        case .usage: 0
         case .env: 0
         case .disk: Int((store.cleanableBytes + 536_870_912) / 1_073_741_824)
         case .setup: store.failingChecks
