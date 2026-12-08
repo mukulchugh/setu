@@ -125,6 +125,24 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
         "env.summary" => blocking(d, |d| Ok(d.env_summary())).await,
         // Settings (`settings.rs`) read and write config.toml. Agents may read them, never write:
         // several guard deletion (claim expiry, archive limits and retention).
+        "git.herds" => {
+            let d2 = d.clone();
+            let herds = tokio::task::spawn_blocking(move || d2.git_herds(false)).await?;
+            Ok(json!({ "herds": herds }))
+        }
+        "git.maintain" => {
+            if actor(req) == "mcp" {
+                bail!("agents cannot start git maintenance; ask the user to run `setu maintain`");
+            }
+            let d2 = d.clone();
+            let out = crate::prio::spawn_blocking(move || {
+                let (owned, _) = d2.reconcile_git_maintenance();
+                let ran = d2.git_maintenance_pass(true);
+                (owned, ran)
+            })
+            .await?;
+            Ok(json!({ "owned": out.0, "repos": out.1 }))
+        }
         "usage.live" => Ok(d.usage_live()),
         "usage.summary" => {
             let since = req.get("since_secs").and_then(Value::as_u64).unwrap_or(86_400);

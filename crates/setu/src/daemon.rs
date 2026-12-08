@@ -32,6 +32,7 @@ mod env_cmds;
 mod logs;
 mod disk_cmds;
 mod usage_cmds;
+mod git_cmds;
 mod worktrees;
 mod autoremove_cmds;
 #[cfg(test)]
@@ -1247,7 +1248,38 @@ pub async fn run() -> Result<i32> {
     // The usage ledger's sampler, off the runtime thread.
     let mut usage_every = crate::settings::usage_sample_every();
     let mut usage_tick = tokio::time::interval(usage_every);
+    // Git maintenance for managed repos: its own timer and busy flag, since one repo's repack can
+    // take minutes and must not hold up disk clean or adoption. The first pass waits one period.
+    let mut git_every = crate::settings::git_maintenance_every();
+    let mut git_tick = tokio::time::interval_at(tokio::time::Instant::now() + git_every, git_every);
+    let git_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Owning the config keys: at start, whenever the setting flips, and again on the next turn
+    // after a try that failed (git's config lock held by another git).
+    let mut owning = crate::settings::git_own_maintenance();
+    let reconcile_due = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reconciling = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
+        if crate::settings::git_own_maintenance() != owning {
+            owning = !owning;
+            reconcile_due.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if reconcile_due.load(std::sync::atomic::Ordering::SeqCst) && !reconciling.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            reconcile_due.store(false, std::sync::atomic::Ordering::SeqCst);
+            let (d, due, busy) = (daemon.clone(), reconcile_due.clone(), reconciling.clone());
+            crate::prio::spawn_blocking(move || {
+                let (_, failed) = d.reconcile_git_maintenance();
+                if failed {
+                    due.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        let want_git = crate::settings::git_maintenance_every();
+        if want_git != git_every {
+            git_every = want_git;
+            git_tick = tokio::time::interval_at(tokio::time::Instant::now() + git_every, git_every);
+        }
+
         let want_usage = crate::settings::usage_sample_every();
         if want_usage != usage_every {
             usage_every = want_usage;
@@ -1267,7 +1299,24 @@ pub async fn run() -> Result<i32> {
             ar_tick = tokio::time::interval_at(tokio::time::Instant::now() + ar_every, ar_every);
         }
         tokio::select! {
-            _ = tick.tick() => daemon.sweep().await,
+            _ = tick.tick() => {
+                daemon.sweep().await;
+                // Herds are checked on every sweep, from the process table alone.
+                if crate::settings::git_contain_herds() {
+                    let d = daemon.clone();
+                    tokio::task::spawn_blocking(move || d.contain_git_herds());
+                }
+            }
+            _ = git_tick.tick() => {
+                if !git_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let (d, busy) = (daemon.clone(), git_busy.clone());
+                    crate::prio::spawn_blocking(move || {
+                        d.reconcile_git_maintenance();
+                        d.git_maintenance_pass(false);
+                        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+            }
             _ = usage_tick.tick() => {
                 // Normal priority: a starved sampler would report stale figures exactly when the
                 // machine is loaded. It holds no lock any request waits on.

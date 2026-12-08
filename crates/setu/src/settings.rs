@@ -103,6 +103,9 @@ pub static SPECS: &[Spec] = &[
     spec("worktrees.git_timeout", "Worktrees", "Git timeout", "Limit for git status, fetch, worktree add and listing ignored files.", Dur, "2m", 5 * S, H),
     spec("worktrees.remove_timeout", "Worktrees", "Remove timeout", "Limit for git worktree remove.", Dur, "15m", 30 * S, D),
     spec("worktrees.archive_timeout", "Worktrees", "Archive timeout", "Limit for writing or restoring a removed worktree's archive.", Dur, "10m", 30 * S, D),
+    spec("git.own_maintenance", "Worktrees", "Run git maintenance for managed repos", "Turn off git's automatic maintenance in each managed repo (it starts one copy per fetch) and run it once per repo instead. Turning this off puts back what Setu changed.", Bool, "true", 0, 0),
+    spec("git.maintenance_every", "Worktrees", "Run git maintenance every", "How often Setu runs maintenance on each managed repo, one repo at a time, at background priority.", Dur, "1h", 10 * M, 7 * D),
+    spec("git.contain_herds", "Worktrees", "Stop duplicate git maintenance", "When several of git's automatic maintenance runs work on one managed repo, keep the oldest and stop the rest.", Bool, "true", 0, 0),
     spec("worktrees.trash_deleters", "Worktrees", "Parallel deletes", "Removed worktrees deleted at the same time in the background.", Count, "4", 1, 32),
     // Cleanup
     spec("cleanup.disk_every", "Cleanup", "Clean disk every", "How often Setu cleans regenerable folders of stopped runs past their policy.", Dur, "1h", 5 * M, 7 * D),
@@ -335,6 +338,15 @@ pub fn auto_remove_every() -> Duration {
 }
 pub fn archive_keep_secs() -> u64 {
     current().num("cleanup.archive_keep")
+}
+pub fn git_own_maintenance() -> bool {
+    current().num("git.own_maintenance") != 0
+}
+pub fn git_maintenance_every() -> Duration {
+    Duration::from_secs(current().num("git.maintenance_every").max(60))
+}
+pub fn git_contain_herds() -> bool {
+    current().num("git.contain_herds") != 0
 }
 pub fn usage_enabled() -> bool {
     current().num("usage.enabled") != 0
@@ -576,7 +588,7 @@ mod tests {
         assert!(c.auto_remove.enabled, "valid keys keep their value");
         assert_eq!(GlobalConfig { auto_remove: crate::globalcfg::AutoRemoveCfg { enabled: false, ..c.auto_remove.clone() }, ..c.clone() }, d);
         // Every key outside the tables settings.rs reads itself is covered here.
-        let typed: Vec<_> = SPECS.iter().filter(|s| !["runs", "worktrees", "cleanup", "claims", "usage"].contains(&s.key.split('.').next().unwrap_or("")) && s.kind != Kind::Bool).map(|s| s.key).collect();
+        let typed: Vec<_> = SPECS.iter().filter(|s| !["runs", "worktrees", "cleanup", "claims", "usage", "git"].contains(&s.key.split('.').next().unwrap_or("")) && s.kind != Kind::Bool).map(|s| s.key).collect();
         let t: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         let flagged: Vec<_> = resolve(&t).problems.into_iter().map(|p| p.key).collect();
         assert_eq!(flagged, typed);

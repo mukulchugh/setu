@@ -29,6 +29,7 @@ setu: run every worktree's app and workers at its own local URL
                                   for normal memory pressure. `setu heavy` alone shows the slots in use
   setu mem [--all] [--json]       memory per agent session (with what it started), worktree and app
   setu top [--json]               CPU, memory, disk and energy per worktree over the last few seconds
+  setu maintain [--json]          run git maintenance on every managed repo now, one at a time
   setu usage [--since 24h] [--json]
                                      CPU time, disk written and energy per worktree, from the ledger
   setu disk clean [--apply] [--include-unmanaged] [--now [--deps]]
@@ -502,6 +503,7 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
         Some("logs") => logs(&args[1..]).await,
         Some("disk") => disk(&args[1..]).await,
         Some("top") => top(&args[1..]).await,
+        Some("maintain") => maintain(&args[1..]).await,
         Some("usage") => usage(&args[1..]).await,
         Some("setup") => setup_cmd(&args[1..]).await,
         Some("doctor") => doctor_cmd(&args[1..]).await,
@@ -984,7 +986,7 @@ fn with_real_ctx<R>(f: impl FnOnce(&mut crate::onboard::Ctx) -> R) -> Result<R> 
 /// word, `import-v1` without `--apply`) never installs or starts anything.
 fn needs_daemon(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        Some("up" | "down" | "start" | "stop" | "restart" | "pin" | "unpin" | "ls" | "alias" | "new" | "history" | "autoremove" | "adopt" | "rm" | "retry-setup" | "forget" | "restore" | "claim" | "release" | "claims" | "disk" | "env" | "top" | "usage") => true,
+        Some("up" | "down" | "start" | "stop" | "restart" | "pin" | "unpin" | "ls" | "alias" | "new" | "history" | "autoremove" | "adopt" | "rm" | "retry-setup" | "forget" | "restore" | "claim" | "release" | "claims" | "disk" | "env" | "top" | "usage" | "maintain") => true,
         Some("import-v1") => args.iter().any(|a| a == "--apply"),
         _ => false,
     }
@@ -1095,9 +1097,25 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
             proxy_port,
             setu_app: std::env::var_os("HOME").and_then(|h| crate::app::doctor_status(crate::app::find_bundled().as_deref(), std::path::Path::new(&h), &crate::app::is_running)),
             settings_problems: crate::settings::current().problems.clone(),
+            git_auto_maintenance: git_auto_maintenance_repos(),
         },
         &sys,
     ))
+}
+
+/// Managed repos whose effective `maintenance.auto` is not false.
+fn git_auto_maintenance_repos() -> Vec<std::path::PathBuf> {
+    let mut repos: Vec<std::path::PathBuf> = crate::config::load_all().unwrap_or_default().into_iter().map(|c| c.repo).collect();
+    repos.sort();
+    repos.dedup();
+    repos
+        .into_iter()
+        .filter(|r| r.is_dir())
+        .filter(|r| {
+            let out = std::process::Command::new("git").arg("-C").arg(r).args(["config", "--get", "maintenance.auto"]).output();
+            !matches!(out, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "false")
+        })
+        .collect()
 }
 
 async fn doctor_cmd(args: &[String]) -> Result<()> {
@@ -1267,6 +1285,37 @@ async fn alias_cmd(args: &[String]) -> Result<()> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+/// `setu maintain`: one git maintenance pass on every managed repo now.
+async fn maintain(args: &[String]) -> Result<()> {
+    if let Some(a) = args.iter().find(|a| *a != "--json") {
+        bail!("unknown argument {a:?}; usage: setu maintain [--json]");
+    }
+    let out = api::call(json!({ "cmd": "git.maintain" })).await?;
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    for o in out["owned"].as_array().into_iter().flatten() {
+        println!("took over maintenance of {} (set {})", o["repo"].as_str().unwrap_or(""), o["set"]);
+    }
+    let repos = out["repos"].as_array().cloned().unwrap_or_default();
+    if repos.is_empty() {
+        println!("no managed repo has git's automatic maintenance off, so git maintains them itself");
+    }
+    for r in repos {
+        let repo = r["repo"].as_str().unwrap_or("");
+        match r["error"].as_str() {
+            Some(e) => println!("  failed  {repo}: {e}"),
+            None => println!(
+                "  {:>6.1}s  {repo}: loose objects {} -> {}, packs {} -> {}",
+                r["seconds"].as_f64().unwrap_or(0.0),
+                r["loose_before"], r["loose_after"], r["packs_before"], r["packs_after"]
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// `setu top`: the usage ledger's last sample, per worktree.
