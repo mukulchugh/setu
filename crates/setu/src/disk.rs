@@ -652,6 +652,8 @@ mod tests {
 
     #[test]
     fn eligible_after_policy_and_cleans() {
+        // clean_one writes a history event under SETU_HOME: keep it in this test's own sandbox.
+        let _sb = crate::env::tests::sandbox();
         let d = git_repo();
         let c = cfg(&[".next/dev/cache"], Some(Duration::from_secs(60)));
         let w = wt(d.path(), Some(now_secs() - 120));
@@ -679,6 +681,8 @@ mod tests {
     /// and an item with no policy at all is included, but every safety rule still holds.
     #[test]
     fn purge_ignores_policy_age_but_not_safety() {
+        // clean_one writes a history event under SETU_HOME: keep it in this test's own sandbox.
+        let _sb = crate::env::tests::sandbox();
         let d = git_repo();
         let purge = Policy { purge: true, ..Default::default() };
         let waiting = cfg(&[".next/dev/cache"], Some(Duration::from_secs(7 * 86_400)));

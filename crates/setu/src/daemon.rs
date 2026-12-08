@@ -31,6 +31,7 @@ mod lifecycle;
 mod env_cmds;
 mod logs;
 mod disk_cmds;
+mod usage_cmds;
 mod worktrees;
 mod autoremove_cmds;
 #[cfg(test)]
@@ -60,6 +61,10 @@ pub struct Daemon {
     /// Store path -> (measured at, logical bytes). A shared store holds hundreds of thousands of
     /// files and changes slowly, so `disk.report` reuses a measurement for `STORE_TTL`.
     store_sizes: Arc<Mutex<HashMap<std::path::PathBuf, StoreSize>>>,
+    /// The usage ledger's sampler state (`usage_cmds.rs`).
+    usage: Mutex<usage_cmds::UsageState>,
+    /// The last usage sample, for `usage.live`.
+    usage_live: Mutex<usage_cmds::LiveSample>,
     /// Test hook: make `persist_durable` fail.
     #[cfg(test)]
     fail_persist: std::sync::atomic::AtomicBool,
@@ -205,6 +210,8 @@ impl Daemon {
             life: Mutex::new(HashMap::new()),
             install_slots: Arc::new(tokio::sync::Semaphore::new(crate::settings::installs_at_once())),
             store_sizes: Arc::default(),
+            usage: Mutex::default(),
+            usage_live: Mutex::default(),
             #[cfg(test)]
             fail_persist: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -1237,7 +1244,15 @@ pub async fn run() -> Result<i32> {
     // Hourly by default, and not at startup: opt-in auto-removal of merged or long-idle worktrees.
     let mut ar_every = crate::settings::auto_remove_every();
     let mut ar_tick = tokio::time::interval_at(tokio::time::Instant::now() + ar_every, ar_every);
+    // The usage ledger's sampler, off the runtime thread.
+    let mut usage_every = crate::settings::usage_sample_every();
+    let mut usage_tick = tokio::time::interval(usage_every);
     loop {
+        let want_usage = crate::settings::usage_sample_every();
+        if want_usage != usage_every {
+            usage_every = want_usage;
+            usage_tick = tokio::time::interval(usage_every);
+        }
         let (want_sweep, want_disk, want_ar) = (crate::settings::check_every(), crate::settings::disk_clean_every(), crate::settings::auto_remove_every());
         if want_sweep != sweep_every {
             sweep_every = want_sweep;
@@ -1253,6 +1268,14 @@ pub async fn run() -> Result<i32> {
         }
         tokio::select! {
             _ = tick.tick() => daemon.sweep().await,
+            _ = usage_tick.tick() => {
+                // Normal priority: a starved sampler would report stale figures exactly when the
+                // machine is loaded. It holds no lock any request waits on.
+                if crate::settings::usage_enabled() {
+                    let d = daemon.clone();
+                    tokio::task::spawn_blocking(move || d.sample_usage());
+                }
+            }
             _ = disk_tick.tick() => {
                 // The daemon's own chore, at background priority (prio.rs). Never awaited here: a
                 // throttled chore must not hold up the sweep. An hour still running skips the next.
@@ -1263,6 +1286,7 @@ pub async fn run() -> Result<i32> {
                 let daemon = daemon.clone();
                 crate::prio::spawn(async move {
                     daemon.prune_redaction_history().await;
+                    daemon.prune_usage().await;
                     let d = daemon.clone();
                     let adopted = tokio::task::spawn_blocking(move || config::load_all().map(|c| d.adopt_declared(&c))).await;
                     match adopted {

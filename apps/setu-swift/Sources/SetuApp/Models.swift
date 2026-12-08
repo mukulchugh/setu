@@ -478,3 +478,90 @@ func isSecretName(_ name: String) -> Bool {
     let u = name.uppercased()
     return ["KEY", "TOKEN", "SECRET", "PASSWORD"].contains { u.contains($0) } || u.hasSuffix("PASS") || u == "DATABASE_URL" || u.hasSuffix("_DSN")
 }
+
+/// `usage.live`: each worktree's use over the daemon's last sample, as rates.
+struct UsageLive: Decodable, Sendable {
+    var sampled: Bool
+    var intervalMs: Int
+    var runs: [UsageRow]
+    var other: UsageRow?
+    var total: UsageRow?
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        sampled = c.val(.sampled, false)
+        intervalMs = c.val(.intervalMs, 0)
+        runs = c.val(.runs, [])
+        other = c.val(.other, nil)
+        total = c.val(.total, nil)
+    }
+    enum CodingKeys: String, CodingKey { case sampled, intervalMs = "interval_ms", runs, other, total }
+}
+
+struct UsageRow: Decodable, Sendable, Identifiable {
+    var run: String
+    var cpuPercent: Double
+    var memory: UInt64
+    var diskReadPerSec: Double
+    var diskWrittenPerSec: Double
+    var watts: Double
+    var processes: Int
+    var id: String { run }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        run = c.val(.run, "")
+        cpuPercent = c.val(.cpuPercent, 0)
+        memory = c.val(.memory, 0)
+        diskReadPerSec = c.val(.diskReadPerSec, 0)
+        diskWrittenPerSec = c.val(.diskWrittenPerSec, 0)
+        watts = c.val(.watts, 0)
+        processes = c.val(.processes, 0)
+    }
+    enum CodingKeys: String, CodingKey {
+        case run, memory, watts, processes
+        case cpuPercent = "cpu_percent", diskReadPerSec = "disk_read_per_sec", diskWrittenPerSec = "disk_written_per_sec"
+    }
+}
+
+/// `usage.summary`: stored totals per worktree over a window.
+struct UsageSummary: Decodable, Sendable {
+    var bucketSecs: Int
+    var runs: [UsageTotal]
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        bucketSecs = c.val(.bucketSecs, 300)
+        runs = c.val(.runs, [])
+    }
+    enum CodingKeys: String, CodingKey { case bucketSecs = "bucket_secs", runs }
+}
+
+struct UsageTotal: Decodable, Sendable, Identifiable {
+    var run: String
+    var cpuSeconds: Double
+    var diskWritten: UInt64
+    var energyJoules: Double
+    var memoryPeak: UInt64
+    var id: String { run }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        run = c.val(.run, "")
+        cpuSeconds = c.val(.cpuSeconds, 0)
+        diskWritten = c.val(.diskWritten, 0)
+        energyJoules = c.val(.energyJoules, 0)
+        memoryPeak = c.val(.memoryPeak, 0)
+    }
+    enum CodingKeys: String, CodingKey {
+        case run
+        case cpuSeconds = "cpu_seconds", diskWritten = "disk_written", energyJoules = "energy_joules", memoryPeak = "memory_peak"
+    }
+}
+
+func cpuText(_ percent: Double) -> String { "\(Int(percent.rounded()))%" }
+
+func cpuSecondsText(_ s: Double) -> String {
+    if s >= 3600 { return String(format: "%.1f h", s / 3600) }
+    if s >= 60 { return String(format: "%.1f min", s / 60) }
+    return "\(Int(s.rounded())) s"
+}
+
+/// Processes working in no worktree are reported under the empty run key.
+func runLabel(_ run: String) -> String { run.isEmpty ? "No worktree" : run }

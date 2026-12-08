@@ -1,5 +1,6 @@
 //! The one SQLite-format database (slice 8, engine switched to Turso in slice 8b): `<state>/setu.db`.
-//! Runs, leases, claims, removal operations, auto-remove state and the audit `events` all live here,
+//! Runs, leases, claims, removal operations, auto-remove state, the audit `events` and the usage
+//! ledger (`usage`, five-minute totals per worktree, see `ledger.rs`) all live here,
 //! so a claim check, a removal step and a port release can commit together. Plans:
 //! docs/slices/08-sqlite.md and docs/slices/08b-turso.md.
 //!
@@ -113,9 +114,26 @@ ALTER TABLE meta_new RENAME TO meta;
 /// Version 4: custom hosts added with `setu alias`, kept with the run (JSON array of hostnames).
 const V4: &str = "ALTER TABLE runs ADD COLUMN custom_aliases_json TEXT NOT NULL DEFAULT '[]';";
 
+/// Version 5: the usage ledger (`ledger.rs`), one row per worktree per five-minute bucket.
+/// `run_key` '' holds processes in no worktree. Numbers only: no commands or paths.
+const V5: &str = "
+CREATE TABLE usage (
+    run_key TEXT NOT NULL,
+    bucket INTEGER NOT NULL,
+    cpu_ns INTEGER NOT NULL,
+    disk_read INTEGER NOT NULL,
+    disk_written INTEGER NOT NULL,
+    energy_nj INTEGER NOT NULL,
+    mem_peak INTEGER NOT NULL,
+    procs_peak INTEGER NOT NULL,
+    PRIMARY KEY (run_key, bucket)
+);
+CREATE INDEX usage_bucket ON usage (bucket);
+";
+
 /// Forward-only; the schema version is `PRAGMA user_version` = number of steps applied (the same
 /// numbering `rusqlite_migration` used, so existing files line up).
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 const BACKUPS_KEEP: usize = 3;
@@ -640,7 +658,7 @@ pub(crate) mod tests {
             let bt = c.scalar_i64("PRAGMA busy_timeout", ())?;
             assert_eq!((jm.as_str(), sync, fk, bt), ("wal", 1, 1, 5000));
             let tables: Vec<String> = c.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal%' ORDER BY name", (), |r| Ok(r.get(0)?))?;
-            assert_eq!(tables, ["autoremove", "claims", "events", "leases", "meta", "removal_ops", "runs"]);
+            assert_eq!(tables, ["autoremove", "claims", "events", "leases", "meta", "removal_ops", "runs", "usage"]);
             assert_eq!(c.scalar_i64("SELECT count(*) FROM sqlite_master WHERE type='index' AND name LIKE 'events_%'", ())?, 3);
             assert_eq!(c.scalar_i64("PRAGMA user_version", ())?, SCHEMA_VERSION);
             let meta_sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name = 'meta'", (), |r| Ok(r.get(0)?))?;
@@ -722,8 +740,9 @@ pub(crate) mod tests {
         let (d, path) = stage_v3("mig-v4");
         let db = Db::open(&path).unwrap();
         db.with(|c| {
-            assert_eq!(c.scalar_i64("PRAGMA user_version", ())?, 4);
+            assert_eq!(c.scalar_i64("PRAGMA user_version", ())?, SCHEMA_VERSION);
             assert_eq!(c.scalar_i64("SELECT count(*) FROM runs WHERE key = 'p/r' AND custom_aliases_json = '[]'", ())?, 1, "old rows get an empty list");
+            assert_eq!(c.scalar_i64("SELECT count(*) FROM usage", ())?, 0, "the ledger starts empty");
             Ok(())
         })
         .unwrap();
@@ -843,10 +862,10 @@ pub(crate) mod tests {
     fn a_failed_migration_step_rolls_back_with_its_version_bump() {
         let (db, d) = temp_db("migfail");
         let r = db.with(|c| {
-            let steps: &[&str] = &[V1, V2, V3, V4, "CREATE TABLE half (x INTEGER); INSERT INTO half VALUES (1); INSERT INTO no_such_table VALUES (1);"];
+            let steps: &[&str] = &[V1, V2, V3, V4, V5, "CREATE TABLE half (x INTEGER); INSERT INTO half VALUES (1); INSERT INTO no_such_table VALUES (1);"];
             migrate(c, steps)
         });
-        assert!(r.unwrap_err().to_string().contains("migration to schema v5"));
+        assert!(r.unwrap_err().to_string().contains("migration to schema v6"));
         db.with(|c| {
             assert_eq!(c.scalar_i64("PRAGMA user_version", ())?, SCHEMA_VERSION, "the version did not advance");
             assert_eq!(c.scalar_i64("SELECT count(*) FROM sqlite_master WHERE name = 'half'", ())?, 0, "the half-applied step left nothing");

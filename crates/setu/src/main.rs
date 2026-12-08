@@ -78,6 +78,8 @@ mod proxy;
 #[cfg_attr(any(windows, feature = "inspect-only"), allow(dead_code))]
 mod recipes;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
+mod ledger;
+#[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod selfupdate;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod settings;

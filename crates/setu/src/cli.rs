@@ -28,6 +28,9 @@ setu: run every worktree's app and workers at its own local URL
                                   machine-wide slot: at most [heavy] slots at once; a second job waits
                                   for normal memory pressure. `setu heavy` alone shows the slots in use
   setu mem [--all] [--json]       memory per agent session (with what it started), worktree and app
+  setu top [--json]               CPU, memory, disk and energy per worktree over the last few seconds
+  setu usage [--since 24h] [--json]
+                                     CPU time, disk written and energy per worktree, from the ledger
   setu disk clean [--apply] [--include-unmanaged] [--now [--deps]]
                                      delete regenerable items of stopped runs past policy
   setu disk prune <store> [--apply]
@@ -498,6 +501,8 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
         }
         Some("logs") => logs(&args[1..]).await,
         Some("disk") => disk(&args[1..]).await,
+        Some("top") => top(&args[1..]).await,
+        Some("usage") => usage(&args[1..]).await,
         Some("setup") => setup_cmd(&args[1..]).await,
         Some("doctor") => doctor_cmd(&args[1..]).await,
         Some("--version" | "version") => {
@@ -979,7 +984,7 @@ fn with_real_ctx<R>(f: impl FnOnce(&mut crate::onboard::Ctx) -> R) -> Result<R> 
 /// word, `import-v1` without `--apply`) never installs or starts anything.
 fn needs_daemon(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        Some("up" | "down" | "start" | "stop" | "restart" | "pin" | "unpin" | "ls" | "alias" | "new" | "history" | "autoremove" | "adopt" | "rm" | "retry-setup" | "forget" | "restore" | "claim" | "release" | "claims" | "disk" | "env") => true,
+        Some("up" | "down" | "start" | "stop" | "restart" | "pin" | "unpin" | "ls" | "alias" | "new" | "history" | "autoremove" | "adopt" | "rm" | "retry-setup" | "forget" | "restore" | "claim" | "release" | "claims" | "disk" | "env" | "top" | "usage") => true,
         Some("import-v1") => args.iter().any(|a| a == "--apply"),
         _ => false,
     }
@@ -1264,6 +1269,84 @@ async fn alias_cmd(args: &[String]) -> Result<()> {
     }
 }
 
+/// `setu top`: the usage ledger's last sample, per worktree.
+async fn top(args: &[String]) -> Result<()> {
+    use crate::disk::human_bytes;
+    if let Some(a) = args.iter().find(|a| *a != "--json") {
+        bail!("unknown argument {a:?}; usage: setu top [--json]");
+    }
+    let out = api::call(json!({ "cmd": "usage.live" })).await?;
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if out["sampled"].as_bool() != Some(true) {
+        println!("no sample yet: the ledger samples every few seconds (setting usage.sample_every), or usage.enabled is off");
+        return Ok(());
+    }
+    let line = |r: &Value| {
+        format!(
+            "{:>6.1}%  {:>9}  {:>9}/s  {:>6.2} W  {:>4}  {}",
+            r["cpu_percent"].as_f64().unwrap_or(0.0),
+            human_bytes(r["memory"].as_u64().unwrap_or(0)),
+            human_bytes(r["disk_written_per_sec"].as_f64().unwrap_or(0.0) as u64),
+            r["watts"].as_f64().unwrap_or(0.0),
+            r["processes"].as_u64().unwrap_or(0),
+            r["run"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no worktree)")
+        )
+    };
+    println!("{:>7}  {:>9}  {:>11}  {:>8}  {:>4}  worktree   (your processes, last {} ms)", "cpu", "memory", "written", "energy", "procs", out["interval_ms"]);
+    for r in out["runs"].as_array().into_iter().flatten() {
+        println!("{}", line(r));
+    }
+    if let Some(o) = out.get("other").filter(|o| !o.is_null()) {
+        println!("{}", line(o));
+    }
+    println!("{}", line(&out["total"]).replace("(no worktree)", "total"));
+    Ok(())
+}
+
+/// `setu usage`: stored totals per worktree over a window.
+async fn usage(args: &[String]) -> Result<()> {
+    use crate::disk::human_bytes;
+    let mut since = 86_400u64;
+    let mut json_out = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => json_out = true,
+            "--since" => {
+                let v = it.next().ok_or_else(|| anyhow!("--since needs a duration, like 24h or 7d"))?;
+                since = crate::config::parse_duration(v)?.as_secs();
+            }
+            other => bail!("unknown argument {other:?}; usage: setu usage [--since 24h] [--json]"),
+        }
+    }
+    let out = api::call(json!({ "cmd": "usage.summary", "since_secs": since })).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    let rows = out["runs"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        println!("nothing recorded in that window yet: the ledger stores five-minute totals once each window closes");
+        return Ok(());
+    }
+    println!("{:>10}  {:>9}  {:>9}  {:>9}  worktree   (your processes)", "cpu", "written", "energy", "mem peak");
+    for r in rows {
+        let cpu = r["cpu_seconds"].as_f64().unwrap_or(0.0);
+        println!(
+            "{:>10}  {:>9}  {:>7.0} J  {:>9}  {}",
+            if cpu >= 3600.0 { format!("{:.1} h", cpu / 3600.0) } else if cpu >= 60.0 { format!("{:.1} min", cpu / 60.0) } else { format!("{cpu:.1} s") },
+            human_bytes(r["disk_written"].as_u64().unwrap_or(0)),
+            r["energy_joules"].as_f64().unwrap_or(0.0),
+            human_bytes(r["memory_peak"].as_u64().unwrap_or(0)),
+            r["run"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no worktree)")
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,3 +1377,4 @@ mod tests {
         assert!(needs_daemon(&args(&["import-v1", "--apply"])), "applying needs the daemon");
     }
 }
+

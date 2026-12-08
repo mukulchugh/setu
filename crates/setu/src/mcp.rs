@@ -203,6 +203,7 @@ pub fn tools() -> Vec<Value> {
         tool("worktree_claims", "Who holds which worktree, with heartbeat age and whether each claim is stale.", json!({}), &[]),
         tool("worktree_removal_plan", "Evaluate every worktree now and save the ones safe to remove as a plan; returns the plan id, the entries, what is kept and why, and worktrees Setu does not manage. Removes nothing. Only the user can apply a plan, by typing `setu autoremove --apply <id>`.", json!({}), &[]),
         tool("worktree_removal_candidates", "Worktrees that auto-removal will delete after their grace period, with when and why. Read-only: it evaluates nothing and removes nothing. Pinned worktrees are never removed.", json!({}), &[]),
+        tool("worktree_usage", "CPU, memory, disk and energy per worktree: the last few seconds, and totals over a window. Read-only.", json!({ "since_secs": { "type": "integer", "description": "Window for the totals, in seconds. Default 86400 (a day)." } }), &[]),
         tool("disk_report", "What each worktree's declared items (node_modules, build caches) really cost on disk, and what is cleanable.", json!({ "deps": { "type": "boolean", "description": "Also measure dependency directories (slower)." }, "worktrees": { "type": "boolean", "description": "Also measure each worktree's own files outside its declared items: what removing the worktree frees (slow on many worktrees)." } }), &[]),
         tool("disk_clean", "Delete regenerable items of stopped runs that are past policy. Dry run unless apply=true.", json!({ "apply": { "type": "boolean", "description": "Actually delete. Default false lists what would be freed." } }), &[]),
     ]
@@ -332,6 +333,11 @@ async fn call_tool(name: &str, args: &Value, client: Option<&str>) -> Result<Val
             req["preview"] = json!(preview);
             daemon(req, client, !preview).await
         }
+        "worktree_usage" => {
+            let live = daemon(json!({ "cmd": "usage.live" }), client, false).await?;
+            let summary = daemon(json!({ "cmd": "usage.summary", "since_secs": args.get("since_secs").and_then(Value::as_u64).unwrap_or(86_400) }), client, false).await?;
+            Ok(json!({ "live": live, "summary": summary }))
+        }
         "disk_report" => daemon(json!({ "cmd": "disk.report", "deps": args.get("deps").and_then(Value::as_bool).unwrap_or(false), "worktrees": args.get("worktrees").and_then(Value::as_bool).unwrap_or(false) }), client, false).await,
         "disk_clean" => {
             let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
@@ -348,7 +354,7 @@ mod tests {
     #[test]
     fn every_tool_has_an_object_schema() {
         let list = tools();
-        assert_eq!(list.len(), 26);
+        assert_eq!(list.len(), 27);
         for t in &list {
             let name = t["name"].as_str().unwrap();
             assert!(!t["description"].as_str().unwrap().is_empty(), "{name}");
@@ -389,7 +395,7 @@ mod tests {
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert!(handle(&note, &mut client).await.is_none());
         let l = handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), &mut client).await.unwrap();
-        assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 27);
         let bad = handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "env_reveal" } }), &mut client).await.unwrap();
         assert_eq!(bad["error"]["code"], -32602);
     }

@@ -4,11 +4,12 @@ import Observation
 import SwiftUI
 
 enum Pane: String, CaseIterable, Identifiable {
-    case runs, env, disk, setup
+    case runs, usage, env, disk, setup
     var id: String { rawValue }
     var title: String {
         switch self {
         case .runs: "Runs"
+        case .usage: "Usage"
         case .env: "Environments"
         case .disk: "Disk"
         case .setup: "Config"
@@ -17,6 +18,7 @@ enum Pane: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .runs: "play.square.stack"
+        case .usage: "gauge.with.dots.needle.33percent"
         case .env: "list.bullet.rectangle"
         case .disk: "internaldrive"
         case .setup: "checklist"
@@ -32,11 +34,16 @@ final class Store {
     var loaded = false
     var runs: [Run] = []
     var disk: DiskReport?
+    var usage: UsageLive?
+    var usageToday: UsageSummary?
+    /// Set when the daemon does not know the usage commands (an older Setu).
+    var usageUnavailable = false
     var checks: [Check]?
     var pane: Pane = {
         switch ProcessInfo.processInfo.environment["SETU_SECTION"] ?? "" {
         case "environments", "env": .env
         case "disk": .disk
+        case "usage": .usage
         case "config", "setup": .setup
         default: .runs
         }
@@ -78,6 +85,8 @@ final class Store {
         windowEpoch += 1
         diskSeq += 1
         disk = nil
+        usage = nil
+        usageToday = nil
         checks = nil
         showLogs = false
         runSelection = []
@@ -271,6 +280,20 @@ final class Store {
         let seq = diskSeq
         if let d: DiskReport = await work({ try await daemon.call(request("disk.report", ["deps": false])) }), seq == diskSeq {
             disk = d
+        }
+    }
+
+    /// The ledger's last sample and today's totals. Errors are shown in the pane, not as alerts:
+    /// this runs every few seconds while the pane is open.
+    func refreshUsage() async {
+        do {
+            let live: UsageLive = try await daemon.call(request("usage.live"), timeout: 5)
+            let day: UsageSummary = try await daemon.call(request("usage.summary", ["since_secs": 86_400]), timeout: 5)
+            usage = live
+            usageToday = day
+            usageUnavailable = false
+        } catch {
+            usageUnavailable = true
         }
     }
 

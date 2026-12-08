@@ -33,6 +33,25 @@ pub fn footprint(pid: i32) -> Option<u64> {
     sys::footprint(pid)
 }
 
+/// One process's cumulative counters, as the kernel reports them. CPU in nanoseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub cpu_ns: u64,
+    /// CPU of reaped children (and their reaped descendants).
+    pub child_cpu_ns: u64,
+    /// Physical footprint now, the figure Activity Monitor's Memory column shows.
+    pub footprint: u64,
+    pub disk_read: u64,
+    pub disk_written: u64,
+    pub energy_nj: u64,
+}
+
+/// CPU, memory, disk and energy counters of a process this user may read (macOS only: other
+/// users' processes, and other platforms, give None).
+pub fn usage(pid: i32) -> Option<Usage> {
+    sys::usage(pid)
+}
+
 /// Group members plus all recursive descendants of each (catches children that left the group).
 pub fn tree(pgid: i32) -> Vec<i32> {
     let mut seen: BTreeSet<i32> = BTreeSet::new();
@@ -446,6 +465,59 @@ mod sys {
         buf
     }
 
+    /// `struct rusage_info_v6` from `<sys/resource.h>`: the 16-byte uuid, then 56 u64 fields
+    /// (50 named, 6 reserved). The kernel writes the whole struct for `RUSAGE_INFO_V6`, so the
+    /// size must match exactly; a test checks it against the header's 464 bytes.
+    #[repr(C)]
+    pub struct RusageInfoV6 {
+        pub uuid: [u8; 16],
+        pub f: [u64; 56],
+    }
+    pub const RUSAGE_INFO_V6: i32 = 6;
+    // Field indexes into `f`, in header order.
+    pub const RI_USER_TIME: usize = 0;
+    pub const RI_SYSTEM_TIME: usize = 1;
+    pub const RI_PHYS_FOOTPRINT: usize = 7;
+    pub const RI_CHILD_USER_TIME: usize = 10;
+    pub const RI_CHILD_SYSTEM_TIME: usize = 11;
+    pub const RI_DISKIO_BYTESREAD: usize = 16;
+    pub const RI_DISKIO_BYTESWRITTEN: usize = 17;
+    pub const RI_ENERGY_NJ: usize = 40;
+
+    /// Mach time units to nanoseconds: rusage CPU times are in mach units, which are not
+    /// nanoseconds on Apple silicon (125/3 per unit).
+    // libc marks mach_timebase_info deprecated in favour of another crate; it is the same call.
+    #[allow(deprecated)]
+    fn mach_to_ns(t: u64) -> u64 {
+        static TB: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        let (n, d) = *TB.get_or_init(|| {
+            let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+            // SAFETY: tb is a writable mach_timebase_info.
+            let ok = unsafe { libc::mach_timebase_info(&mut tb) } == 0 && tb.denom != 0;
+            if ok { (tb.numer as u64, tb.denom as u64) } else { (1, 1) }
+        });
+        ((t as u128) * (n as u128) / (d as u128)) as u64
+    }
+
+    pub fn usage(pid: i32) -> Option<super::Usage> {
+        // SAFETY: RusageInfoV6 is plain data; all-zero is valid.
+        let mut info: RusageInfoV6 = unsafe { std::mem::zeroed() };
+        // SAFETY: info is a writable buffer the size of rusage_info_v6, which flavor V6 fills.
+        let r = unsafe { libc::proc_pid_rusage(pid, RUSAGE_INFO_V6, &mut info as *mut _ as *mut libc::rusage_info_t) };
+        if r != 0 {
+            return None;
+        }
+        let f = &info.f;
+        Some(super::Usage {
+            cpu_ns: mach_to_ns(f[RI_USER_TIME].saturating_add(f[RI_SYSTEM_TIME])),
+            child_cpu_ns: mach_to_ns(f[RI_CHILD_USER_TIME].saturating_add(f[RI_CHILD_SYSTEM_TIME])),
+            footprint: f[RI_PHYS_FOOTPRINT],
+            disk_read: f[RI_DISKIO_BYTESREAD],
+            disk_written: f[RI_DISKIO_BYTESWRITTEN],
+            energy_nj: f[RI_ENERGY_NJ],
+        })
+    }
+
     pub fn footprint(pid: i32) -> Option<u64> {
         // SAFETY: rusage_info_v4 is plain data; all-zero is valid.
         let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
@@ -499,11 +571,44 @@ mod sys {
     pub fn footprint(_pid: i32) -> Option<u64> {
         None
     }
+    pub fn usage(_pid: i32) -> Option<super::Usage> {
+        None
+    }
 }
 
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod tests {
+    /// The struct handed to the kernel must be exactly `rusage_info_v6` (464 bytes in the macOS
+    /// SDK), with `ri_energy_nj` at byte 336.
+    #[test]
+    fn rusage_v6_layout_matches_the_sdk() {
+        assert_eq!(std::mem::size_of::<super::sys::RusageInfoV6>(), 464);
+        assert_eq!(16 + super::sys::RI_ENERGY_NJ * 8, 336);
+    }
+
+    /// CPU time comes back in nanoseconds (rusage reports mach units), matching getrusage.
+    #[test]
+    fn usage_of_self_agrees_with_getrusage() {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let mut x: u64 = 0;
+        while std::time::Instant::now() < until {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        }
+        assert!(x != 7);
+        let u = super::usage(std::process::id() as i32).expect("own process is readable");
+        // SAFETY: plain getrusage into a zeroed struct.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) }, 0);
+        let tv = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1_000;
+        let want = tv(ru.ru_utime) + tv(ru.ru_stime);
+        assert!(u.cpu_ns >= 250_000_000, "{} ns", u.cpu_ns);
+        let ratio = u.cpu_ns as f64 / want as f64;
+        assert!((0.8..1.25).contains(&ratio), "rusage {} ns vs getrusage {} ns", u.cpu_ns, want);
+        assert!(u.footprint > 0);
+        assert!(super::usage(1).is_none(), "launchd belongs to root");
+    }
+
     use super::*;
 
     #[test]

@@ -119,6 +119,9 @@ pub static SPECS: &[Spec] = &[
     // Agents
     spec("claims.ttl", "Agents", "Claims expire after", "An agent's claim on a worktree lapses after this long without renewal.", Dur, "2h", 5 * M, 7 * D),
     spec("claims.ttl_without_pid", "Agents", "Claims without a process expire after", "For claims whose holder gave no process to watch.", Dur, "15m", M, D),
+    spec("usage.enabled", "Agents", "Track usage per worktree", "Sample the CPU, memory, disk and energy of your processes and add them up per worktree.", Bool, "true", 0, 0),
+    spec("usage.sample_every", "Agents", "Sample usage every", "How often the usage ledger reads every process. A sample of about 600 processes takes around 10 ms.", Dur, "5s", S, 5 * M),
+    spec("usage.keep", "Agents", "Keep usage history for", "Five-minute usage totals older than this are deleted.", Dur, "30d", D, 365 * D),
     spec("heavy.slots", "Agents", "Heavy jobs at once", "Jobs run with setu heavy that may run at the same time across all sessions.", Count, "2", 1, 64),
     spec("heavy.min_free_percent", "Agents", "Free memory for another heavy job", "A second job starts only while at least this much memory is free.", Count, "30", 0, 100),
     spec("heavy.wait_max", "Agents", "Heavy job wait limit", "A heavy job gives up waiting for a slot after this long.", Dur, "1h", S, 7 * D),
@@ -332,6 +335,15 @@ pub fn auto_remove_every() -> Duration {
 }
 pub fn archive_keep_secs() -> u64 {
     current().num("cleanup.archive_keep")
+}
+pub fn usage_enabled() -> bool {
+    current().num("usage.enabled") != 0
+}
+pub fn usage_sample_every() -> Duration {
+    Duration::from_secs(current().num("usage.sample_every").max(1))
+}
+pub fn usage_keep_secs() -> u64 {
+    current().num("usage.keep")
 }
 /// 0 means no limit.
 pub fn archive_total_max() -> u64 {
@@ -564,7 +576,7 @@ mod tests {
         assert!(c.auto_remove.enabled, "valid keys keep their value");
         assert_eq!(GlobalConfig { auto_remove: crate::globalcfg::AutoRemoveCfg { enabled: false, ..c.auto_remove.clone() }, ..c.clone() }, d);
         // Every key outside the tables settings.rs reads itself is covered here.
-        let typed: Vec<_> = SPECS.iter().filter(|s| !["runs", "worktrees", "cleanup", "claims"].contains(&s.key.split('.').next().unwrap_or("")) && s.kind != Kind::Bool).map(|s| s.key).collect();
+        let typed: Vec<_> = SPECS.iter().filter(|s| !["runs", "worktrees", "cleanup", "claims", "usage"].contains(&s.key.split('.').next().unwrap_or("")) && s.kind != Kind::Bool).map(|s| s.key).collect();
         let t: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         let flagged: Vec<_> = resolve(&t).problems.into_iter().map(|p| p.key).collect();
         assert_eq!(flagged, typed);
