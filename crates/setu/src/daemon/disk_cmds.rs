@@ -70,7 +70,7 @@ impl Daemon {
             // asks again on every visit to its Disk page. A second request waits for the first.
             static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            let policy = disk::Policy { measure: true, measure_deps, include_unmanaged: false };
+            let policy = disk::Policy { measure: true, measure_deps, ..Default::default() };
             let now = disk::now_secs();
             let uniq = disk::unique_stores(&configs);
             std::thread::scope(|s| {
@@ -101,7 +101,7 @@ impl Daemon {
                 let rest: Vec<Option<disk_measure::Size>> = if measure_worktrees {
                     let inner = (disk_measure::default_threads() / 2).max(1);
                     par_map(&all, 2, |(cfg, wt)| {
-                        let quick = disk::Policy { measure: false, measure_deps: false, include_unmanaged: false };
+                        let quick = disk::Policy::default();
                         let skip: BTreeSet<PathBuf> = disk::candidates(cfg, wt, quick, now).into_iter().map(|c| c.path).collect();
                         Some(disk_measure::measure_with(&wt.worktree, &skip, inner))
                     })
@@ -189,12 +189,13 @@ impl Daemon {
         .await?
     }
 
-    pub async fn disk_clean(self: &Arc<Self>, apply: bool, include_unmanaged: bool) -> Result<Value> {
+    /// `purge` frees space now (see `disk::Policy::purge`); `deps` adds dependencies to it.
+    pub async fn disk_clean(self: &Arc<Self>, apply: bool, include_unmanaged: bool, purge: bool, deps: bool) -> Result<Value> {
         let (configs, runs) = self.snapshot();
         let db = self.db.clone();
         let me = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let policy = disk::Policy { measure: !apply, measure_deps: false, include_unmanaged };
+            let policy = disk::Policy { measure: !apply, measure_deps: false, include_unmanaged: include_unmanaged || purge, purge, deps: purge && deps };
             let now = disk::now_secs();
             let mut done = Vec::new();
             let mut blocked = Vec::new();
@@ -202,7 +203,9 @@ impl Daemon {
             for (cfg, wt) in all_worktrees(&db, &configs, &runs) {
                 // Deepest paths first, so a nested item (.next/dev/cache) goes before its parent (.next/dev).
                 let candidates = disk::candidates(&cfg, &wt, policy, now);
-                blocked.extend(candidates.iter().filter(|c| !c.eligible).map(|c| json!({ "run": c.run, "path": c.path, "reason": c.reason })));
+                // Dependencies a purge was not asked to take are not "kept": they were never in scope.
+                let out_of_scope = |c: &disk::Candidate| purge && !deps && c.kind == crate::model::DiskKind::Deps;
+                blocked.extend(candidates.iter().filter(|c| !c.eligible && !out_of_scope(c)).map(|c| json!({ "run": c.run, "path": c.path, "reason": c.reason })));
                 let mut eligible: Vec<_> = candidates.into_iter().filter(|c| c.eligible).collect();
                 eligible.sort_by_key(|c| std::cmp::Reverse(c.path.components().count()));
                 #[cfg(test)]

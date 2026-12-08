@@ -462,7 +462,9 @@ fn merge_proof(worktree: &Path, repo: &Path, main_dir: &Path, wt_cfg: &WorktreeC
         return Merged::No;
     }
     let base_branch = base.as_deref().map(|b| b.strip_prefix("origin/").unwrap_or(b).to_string()).unwrap_or_default();
-    match gh(main_dir, &branch) {
+    // gh needs a checkout of the repo to run in; a project without a main checkout uses this one.
+    let gh_dir = if main_dir.is_dir() { main_dir } else { worktree };
+    match gh(gh_dir, &branch) {
         Ok(out) if gh_says_merged(&out, &head, &base_branch, origin_owner(repo).as_deref()) => Merged::Yes("pull request"),
         Ok(_) => Merged::No,
         Err(e) => Merged::GhUnavailable(e.lines().next().unwrap_or("").chars().take(120).collect()),
@@ -716,12 +718,20 @@ fn parse_compact_ts(ts: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
 }
 
-/// Delete `<root>/<project>/<run>/<ts>.tar` regular files whose name-encoded timestamp is more
-/// than 30 days old. Touches nothing else: other names, symlinks, deeper paths and unparseable
-/// timestamps are left alone. Empty run and project directories are tidied with `remove_dir`
-/// (which refuses non-empty ones). Returns the deleted files.
+/// Delete `<root>/<project>/<run>/<ts>.tar` regular files whose name-encoded timestamp is older
+/// than `cleanup.archive_keep`, then, while the rest together pass `cleanup.archive_total_max`
+/// (when set), the oldest of them. Touches nothing else: other names, symlinks, deeper paths and
+/// unparseable timestamps are left alone. Empty run and project directories are tidied with
+/// `remove_dir` (which refuses non-empty ones). Returns the deleted files.
 pub fn prune_archives(root: &Path, now: u64) -> Vec<PathBuf> {
+    prune_archives_with(root, now, crate::settings::archive_keep_secs(), crate::settings::archive_total_max())
+}
+
+/// `prune_archives` with the age limit and size limit (0: none) spelled out.
+pub fn prune_archives_with(root: &Path, now: u64, keep_secs: u64, total_max: u64) -> Vec<PathBuf> {
     let mut gone = Vec::new();
+    // (timestamp, size, path) of each archive that survives the age limit.
+    let mut kept: Vec<(u64, u64, PathBuf)> = Vec::new();
     let subdirs = |p: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(p)
             .map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect())
@@ -735,13 +745,34 @@ pub fn prune_archives(root: &Path, now: u64) -> Vec<PathBuf> {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Some(ts) = name.strip_suffix(".tar") else { continue };
                 let Some(at) = parse_compact_ts(ts) else { continue };
-                if !e.file_type().is_ok_and(|t| t.is_file()) || now.saturating_sub(at) <= crate::settings::archive_keep_secs() {
+                if !e.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                if now.saturating_sub(at) <= keep_secs {
+                    kept.push((at, e.metadata().map(|m| m.len()).unwrap_or(0), path));
                     continue;
                 }
                 if std::fs::remove_file(&path).is_ok() {
                     gone.push(path);
                 }
             }
+        }
+    }
+    if total_max > 0 {
+        let mut total: u64 = kept.iter().map(|k| k.1).sum();
+        kept.sort();
+        for (_, size, path) in kept {
+            if total <= total_max {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+                gone.push(path);
+            }
+        }
+    }
+    for project in subdirs(root) {
+        for run in subdirs(&project) {
             let _ = std::fs::remove_dir(&run);
         }
         let _ = std::fs::remove_dir(&project);
@@ -1234,6 +1265,17 @@ mod tests {
         assert_eq!(dec[0].action, "candidate-added", "{dec:?}");
         assert!(dec[0].reason.contains("merged (pull request)"));
         assert_eq!(seen.lock().unwrap().clone().unwrap(), (worktree::main_dir(&f.cfg), "feat/sq".to_string()));
+        // A project with no main checkout: gh runs in the worktree itself instead of failing to
+        // start in a folder that does not exist.
+        let main = worktree::main_dir(&f.cfg);
+        let away = main.with_extension("away");
+        std::fs::rename(&main, &away).unwrap();
+        *seen.lock().unwrap() = None;
+        let mut fresh = AutoState::default();
+        let (dec, _) = run(&f, std::slice::from_ref(&it), &policy(), &mut fresh, T0, "d", &good, false);
+        std::fs::rename(&away, &main).unwrap();
+        assert_eq!(seen.lock().unwrap().clone().map(|s| s.0), Some(it.worktree.clone()), "{dec:?}");
+        assert_eq!(dec[0].action, "candidate-added", "{dec:?}");
     }
 
     #[test]
@@ -1853,6 +1895,33 @@ mod tests {
         assert!(root.join("app/feat-a/20250101T000001Z.tar").symlink_metadata().is_ok(), "symlinks are not followed or removed");
         assert!(!root.join("app/feat-b").exists(), "an emptied run dir is tidied");
         assert!(root.join("app/feat-a").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archives_over_the_size_limit_go_oldest_first() {
+        let root = std::env::temp_dir().join(format!("setu-arch-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let w = |rel: &str, len: usize| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, vec![0u8; len]).unwrap();
+            p
+        };
+        let now = parse_compact_ts("20261112T000000Z").unwrap();
+        let oldest = w("app/a/20261101T000000Z.tar", 400);
+        let middle = w("app/b/20261105T000000Z.tar", 400);
+        let newest = w("app/c/20261110T000000Z.tar", 400);
+        // 1,200 bytes against a 900-byte limit: only the oldest has to go.
+        let gone = prune_archives_with(&root, now, 30 * 86_400, 900);
+        assert_eq!(gone, vec![oldest.clone()]);
+        assert!(!oldest.exists() && middle.exists() && newest.exists());
+        assert!(!root.join("app/a").exists(), "an emptied run dir is tidied");
+        // No limit: nothing more goes.
+        assert!(prune_archives_with(&root, now, 30 * 86_400, 0).is_empty());
+        // A limit below the newest alone empties everything.
+        let gone = prune_archives_with(&root, now, 30 * 86_400, 100);
+        assert_eq!(gone, vec![middle, newest]);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -336,8 +336,17 @@ pub(crate) fn parse_project_with(text: &str, file: &Path, checkout: impl FnOnce(
         setup_steps.push(SetupStep { name: st.name, run: st.run, inputs: st.inputs });
     }
     let repo = paths::expand(&raw.repo);
-    let checkout = if requested.iter().any(|r| r == "auto") { checkout(&repo) } else { None };
-    let (presets, disk_items, stores) = presets::resolve(&requested, checkout.as_deref(), &items, &stores)
+    // `auto` reads the default branch's tracked files; a checkout on disk is the fallback when
+    // git cannot list the repo (tests, a repo with no commits).
+    let auto = requested.iter().any(|r| r == "auto");
+    let files = if auto { presets::default_branch_files(&repo) } else { None };
+    let dir = if auto && files.is_none() { checkout(&repo) } else { None };
+    let markers = match (&files, &dir) {
+        (Some(f), _) => Some(presets::Markers::Tree(f)),
+        (None, Some(d)) => Some(presets::Markers::Dir(d)),
+        (None, None) => None,
+    };
+    let (presets, disk_items, stores) = presets::resolve(&requested, markers.as_ref(), &items, &stores)
         .with_context(|| format!("in {}", file.display()))?;
     let mut cfg = ProjectConfig {
         project: raw.project,
@@ -997,6 +1006,36 @@ run = "bun worker {{literal}}"
         let many = parse_project(&format!("{BASE}preset = ['go', 'node-npm']\n"), Path::new("t")).unwrap();
         assert_eq!(many.presets, ["go", "node-npm"]);
         assert!(parse_project(&format!("{BASE}preset = 'nope'\n"), Path::new("t")).is_err());
+    }
+
+    /// `auto` reads the default branch: an old checkout without the project's markers (the
+    /// first worktree git lists, say) no longer hides them.
+    #[test]
+    fn auto_presets_come_from_the_default_branch_not_a_stale_checkout() {
+        let d = std::env::temp_dir().join(format!("setu-cfg-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let seed = d.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let g = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.email=e@e", "-c", "user.name=e", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        g(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("Cargo.toml"), "").unwrap();
+        g(&seed, &["add", "-A"]);
+        g(&seed, &["commit", "-q", "-m", "init"]);
+        g(&d, &["clone", "-q", "--bare", "seed", "r.git"]);
+        let stale = d.join("stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("package.json"), "{}").unwrap();
+        let t = format!("project='p'\nrepo='{}'\ndomain='d'\n", d.join("r.git").display());
+        let c = parse_project_with(&t, Path::new("p.toml"), |_| Some(stale.clone()), None).unwrap();
+        assert_eq!(c.presets, ["rust-cargo"]);
+        assert!(c.disk_items.iter().any(|i| i.name == "cargo-target"));
+        // No git repo: the checkout is still the fallback.
+        let c = parse_project_with(BASE, Path::new("p.toml"), |_| Some(stale.clone()), None).unwrap();
+        assert_eq!(c.presets, ["js-build"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -241,6 +241,49 @@ fn facts_process_inside_is_a_reason() {
     assert!(skipped.is_empty());
 }
 
+#[test]
+fn a_worktree_daemon_is_detached_and_runs_from_its_dependencies() {
+    let wt = Path::new("/w/feat-a");
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let nx = a(&["node", "/w/feat-a/node_modules/nx/dist/src/daemon/server/start.js"]);
+    assert!(is_worktree_daemon(wt, 1, &nx), "a detached Nx daemon from the worktree's own node_modules");
+    assert!(is_worktree_daemon(wt, 1, &a(&["node", "--conditions", "development", "/w/feat-a/apps/web/node_modules/x/d.js"])));
+    assert!(!is_worktree_daemon(wt, 4242, &nx), "attached to a live parent (an agent's shell): not ours to stop");
+    assert!(!is_worktree_daemon(wt, 1, &a(&["node", "/w/feat-b/node_modules/nx/start.js"])), "another worktree's");
+    assert!(!is_worktree_daemon(wt, 1, &a(&["node", "/w/feat-a/scripts/serve.js"])), "the project's own code, not a dependency");
+    assert!(!is_worktree_daemon(wt, 1, &a(&["/w/feat-a/node_modules/.bin/x"])), "argv[0] alone is not enough: the program, not a script it runs");
+    assert!(!is_worktree_daemon(wt, 1, &a(&["rg", "-n", "x", "."])));
+}
+
+/// `setu rm` stops a daemon the worktree left behind (an Nx daemon, say) instead of refusing,
+/// and still refuses for anything else working in the worktree.
+#[cfg(target_os = "macos")]
+#[test]
+fn rm_stops_the_worktrees_own_daemons() {
+    let f = fx("daemons");
+    let o = new_wt(&f, "feat/d");
+    let w = o.path.canonicalize().unwrap();
+    let script = w.join("node_modules/tool/daemon.sh");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "sleep 30\n").unwrap();
+    // Detach it the way tool daemons do: the starting shell exits, launchd adopts it.
+    Command::new("sh").arg("-c").arg(format!("nohup sh {} >/dev/null 2>&1 &", script.display())).current_dir(&w).status().unwrap();
+    let mut daemon = None;
+    for _ in 0..50 {
+        daemon = crate::procinfo::pids_with_cwd_under(&w).into_iter().find(|p| crate::procinfo::args(*p).is_some_and(|a| a.iter().any(|x| x.ends_with("daemon.sh"))));
+        if daemon.is_some_and(|p| crate::procinfo::ident(p).is_some_and(|i| i.ppid == 1)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let daemon = daemon.expect("the test daemon started");
+    let h = Host::default();
+    do_rm(&f, "feat-d", &o.path, false, &h).unwrap();
+    assert!(!o.path.exists(), "the worktree is removed");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!crate::procinfo::alive(daemon), "its daemon was stopped");
+}
+
 // ---- base, new
 
 #[test]
@@ -434,6 +477,32 @@ fn archive_selection_honours_item_markers() {
     assert!(!got.iter().any(|p| p.starts_with("scratch/web/dist")), "build output beside its marker is regenerable: {got:?}");
     assert!(got.iter().any(|p| p.starts_with("scratch/tools/dist") || p == "scratch/tools"), "an unmarked dist is archived: {got:?}");
     assert!(got.iter().any(|p| p == "scratch/web/package.json"), "{got:?}");
+}
+
+/// A production Next.js build is regenerable and stays out of the archive; secrets beside it,
+/// and a look-alike folder without the build's BUILD_ID, are still archived.
+#[test]
+fn archive_skips_next_build_output_but_keeps_secrets() {
+    let f = fx("nextout");
+    let o = new_wt(&f, "feat/n");
+    let w = &o.path;
+    for (p, c) in [
+        ("scratch/web/.next/BUILD_ID", "b1"),
+        ("scratch/web/.next/server/app.js", "server"),
+        ("scratch/web/.next/static/chunk.js", "static"),
+        ("scratch/web/.next/routes-manifest.json", "{}"),
+        ("scratch/web/.env.local", "secret"),
+        ("scratch/lookalike/.next/server/notes.txt", "hand made"),
+    ] {
+        fs::create_dir_all(w.join(p).parent().unwrap()).unwrap();
+        fs::write(w.join(p), c).unwrap();
+    }
+    let (_, declared, _) = crate::presets::resolve(&["next".into()], None, &[], &[]).unwrap();
+    let got: Vec<String> = irreplaceable(w, &declared).unwrap().iter().map(|p| p.to_string_lossy().trim_end_matches('/').to_string()).collect();
+    assert!(!got.iter().any(|p| p.contains("web/.next/server") || p.contains("web/.next/static")), "build output is regenerable: {got:?}");
+    assert!(got.iter().any(|p| p == "scratch/web/.env.local"), "a secret beside the build is archived: {got:?}");
+    assert!(got.iter().any(|p| p == "scratch/web/.next/BUILD_ID" || p == "scratch/web/.next/routes-manifest.json"), "{got:?}");
+    assert!(got.iter().any(|p| p.starts_with("scratch/lookalike")), "a .next without BUILD_ID is not a build: {got:?}");
 }
 
 #[test]

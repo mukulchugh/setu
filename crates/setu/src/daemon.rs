@@ -1270,7 +1270,7 @@ pub async fn run() -> Result<i32> {
                         Ok(Err(e)) => eprintln!("setu: adopting declared worktrees failed: {e:#}"),
                         _ => {}
                     }
-                    match daemon.disk_clean(true, false).await {
+                    match daemon.disk_clean(true, false, false, false).await {
                         Ok(v) if v["items"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("setu: auto disk clean: {v}"),
                         Err(e) => eprintln!("setu: auto disk clean failed: {e:#}"),
                         _ => {}

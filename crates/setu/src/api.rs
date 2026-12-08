@@ -177,6 +177,8 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
             d.disk_clean(
                 req.get("apply").and_then(Value::as_bool).unwrap_or(false),
                 req.get("include_unmanaged").and_then(Value::as_bool).unwrap_or(false),
+                req.get("purge").and_then(Value::as_bool).unwrap_or(false),
+                req.get("deps").and_then(Value::as_bool).unwrap_or(false),
             )
             .await
         }

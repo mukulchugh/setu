@@ -442,13 +442,13 @@ async fn disk_clean_rereads_status_and_claims_right_before_each_deletion() {
     *d.clean_hook.lock().unwrap() = Some(Box::new(move || {
         claims::claim(&db2, "app/feat-dc", "late-writer", None, claims::now()).unwrap();
     }));
-    let out = d.disk_clean(true, false).await.unwrap();
+    let out = d.disk_clean(true, false, false, false).await.unwrap();
     assert!(o.path.join(".next/blob").exists(), "a claim taken mid-sweep must stop the deletion: {out}");
     assert!(out["items"].as_array().unwrap().iter().any(|i| i["error"].as_str().is_some_and(|e| e.contains("claim"))), "{out}");
     // without the claim the same sweep does clean it
     claims::release(&db, "app/feat-dc", None, claims::now()).unwrap();
     *d.clean_hook.lock().unwrap() = None;
-    d.disk_clean(true, false).await.unwrap();
+    d.disk_clean(true, false, false, false).await.unwrap();
     assert!(!o.path.join(".next").exists());
 }
 
@@ -1748,12 +1748,12 @@ async fn declared_raw_worktrees_are_adopted_once_and_others_are_left_alone() {
     // Nothing changed inside it, and the undeclared worktree stays unmanaged.
     assert!(std::fs::read_dir(&check).unwrap().filter_map(|e| e.ok()).all(|e| ["a", ".git", ".gitignore", "out"].contains(&e.file_name().to_str().unwrap_or(""))));
     // The disk clean that follows in the same tick leaves its items alone: idle time starts now.
-    let cleaned = d.disk_clean(true, false).await.unwrap();
+    let cleaned = d.disk_clean(true, false, false, false).await.unwrap();
     assert!(cleaned["items"].as_array().unwrap().is_empty(), "{cleaned}");
     assert!(check.join("out/x").exists());
     // Control: once it has been idle past the policy, the same clean removes the item.
     d.lock().state.runs.get_mut(&adopted[0]).unwrap().stopped_at = Some(crate::disk::now_secs() - 7200);
-    d.disk_clean(true, false).await.unwrap();
+    d.disk_clean(true, false, false, false).await.unwrap();
     assert!(!check.join("out").exists());
     assert!(!d.lock().state.runs.values().any(|r| r.spec.worktree == other));
     // Idempotent.

@@ -241,30 +241,80 @@ fn matches(root: &Path, marker: &str) -> bool {
     !expand_paths(root, marker).is_empty()
 }
 
-/// Presets whose markers match `checkout`, highest priority first, then by name.
-pub fn detect(checkout: &Path) -> Vec<&'static str> {
-    let mut hits: Vec<&Preset> = all()
-        .iter()
-        .filter(|p| p.any_of.iter().any(|m| matches(checkout, m)) && !p.none_of.iter().any(|m| matches(checkout, m)))
+/// Where `auto` looks for marker files.
+pub enum Markers<'a> {
+    /// A checkout on disk.
+    Dir(&'a Path),
+    /// Tracked file paths, relative and `/`-separated: the repo's default branch.
+    Tree(&'a [String]),
+}
+
+/// Does a tracked path match `marker` segment for segment? Same rules as on disk: `*` within a
+/// segment, and a wildcard never matches `node_modules` or `.git`.
+fn tree_matches(files: &[String], marker: &str) -> bool {
+    let segs: Vec<&str> = marker.split('/').collect();
+    files.iter().any(|f| {
+        let parts: Vec<&str> = f.split('/').collect();
+        parts.len() == segs.len()
+            && segs.iter().zip(&parts).all(|(s, p)| {
+                if s.contains('*') {
+                    *p != "node_modules" && *p != ".git" && seg_match(s, p)
+                } else {
+                    s == p
+                }
+            })
+    })
+}
+
+/// Deepest marker any preset uses, in path segments: tree listings keep only paths this deep.
+const MARKER_DEPTH: usize = 3;
+
+/// Files tracked on `repo`'s default branch, at most `MARKER_DEPTH` segments deep: the
+/// remote's (`origin/HEAD`) when there is one, since a bare repo's own `main` is often never
+/// updated by fetch, else `HEAD`. None when git cannot list either (no repo, no commits).
+/// Detection reads this instead of a checkout so that an old or unusual first worktree
+/// cannot hide the project's real markers.
+pub fn default_branch_files(repo: &Path) -> Option<Vec<String>> {
+    let out = ["refs/remotes/origin/HEAD", "HEAD"].iter().find_map(|r| {
+        let o = std::process::Command::new("git").arg("-C").arg(repo).args(["ls-tree", "-r", "-z", "--name-only", r]).output().ok()?;
+        o.status.success().then_some(o)
+    })?;
+    let files: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .filter(|s| s.split('/').count() <= MARKER_DEPTH)
+        .map(String::from)
         .collect();
+    Some(files)
+}
+
+/// Presets whose markers match, highest priority first, then by name.
+pub fn detect_in(markers: &Markers) -> Vec<&'static str> {
+    let hit = |m: &String| match markers {
+        Markers::Dir(d) => matches(d, m),
+        Markers::Tree(files) => tree_matches(files, m),
+    };
+    let mut hits: Vec<&Preset> = all().iter().filter(|p| p.any_of.iter().any(hit) && !p.none_of.iter().any(hit)).collect();
     hits.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.name.cmp(b.name)));
     hits.into_iter().map(|p| p.name).collect()
 }
 
-/// Resolve the requested presets ("auto" detects from `checkout`) and merge their items and
+/// Resolve the requested presets ("auto" detects from `markers`) and merge their items and
 /// stores with the project's own. Project items replace preset items by name; a project item
 /// with `disabled` removes it. Stores dedupe by name, project wins.
 pub fn resolve(
     requested: &[String],
-    checkout: Option<&Path>,
+    markers: Option<&Markers>,
     project_items: &[RawItem],
     project_stores: &[DiskStore],
 ) -> Result<(Vec<String>, Vec<DiskItem>, Vec<DiskStore>)> {
     let mut names: Vec<&str> = Vec::new();
     for r in requested {
         if r == "auto" {
-            if let Some(c) = checkout {
-                names.extend(detect(c));
+            if let Some(m) = markers {
+                names.extend(detect_in(m));
             }
         } else if all().iter().any(|p| p.name == r) {
             names.push(r);
@@ -346,7 +396,7 @@ mod tests {
     fn shipped_presets_parse() {
         assert_eq!(all().len(), SOURCES.len());
         let next = all().iter().find(|p| p.name == "next").unwrap();
-        assert_eq!(next.items.len(), 3);
+        assert_eq!(next.items.len(), 4);
         assert_eq!(next.items[2].item.clean_after, Some(Duration::from_secs(7 * 86400)));
     }
 
@@ -542,17 +592,62 @@ mod tests {
     }
 
     #[test]
+    fn detects_from_the_default_branch_tree() {
+        let files: Vec<String> = ["Cargo.toml", "apps/web/next.config.mjs", "bun.lock", "node_modules/x/vite.config.js"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(detect_in(&Markers::Tree(&files)), ["next", "node-bun", "rust-cargo"]);
+        // A marker deeper than the pattern, or only inside node_modules, does not count.
+        let deep: Vec<String> = vec!["a/b/c/next.config.js".into(), "node_modules/next.config.js".into()];
+        assert!(detect_in(&Markers::Tree(&deep)).is_empty());
+    }
+
+    #[test]
+    fn tree_listing_is_deep_enough_for_every_marker() {
+        let deepest = all().iter().flat_map(|p| p.any_of.iter().chain(&p.none_of)).map(|m| m.split('/').count()).max().unwrap();
+        assert!(deepest <= MARKER_DEPTH, "a preset marker is {deepest} segments deep; raise MARKER_DEPTH");
+    }
+
+    #[test]
+    fn default_branch_files_read_a_bare_repo() {
+        let d = tmp("tree");
+        let g = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.email=e@e", "-c", "user.name=e", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        let seed = d.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        g(&seed, &["init", "-q", "-b", "main"]);
+        touch(&seed, "Cargo.toml");
+        touch(&seed, "a/b/c/d/deep.txt");
+        g(&seed, &["add", "-A"]);
+        g(&seed, &["commit", "-q", "-m", "init"]);
+        g(&d, &["clone", "-q", "--bare", "seed", "r.git"]);
+        let files = default_branch_files(&d.join("r.git")).unwrap();
+        assert_eq!(files, ["Cargo.toml"]);
+        assert_eq!(detect_in(&Markers::Tree(&files)), ["rust-cargo"]);
+        // A bare repo whose own main is stale: the remote's default branch wins.
+        let r = d.join("r.git");
+        g(&r, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+        touch(&seed, "apps/web/next.config.js");
+        g(&seed, &["add", "-A"]);
+        g(&seed, &["commit", "-q", "-m", "next"]);
+        g(&r, &["fetch", "-q", "origin"]);
+        g(&r, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        assert_eq!(detect_in(&Markers::Tree(&default_branch_files(&r).unwrap())), ["next", "rust-cargo"]);
+        assert!(default_branch_files(&d.join("missing")).is_none());
+    }
+
+    #[test]
     fn detects_bun_and_nested_next() {
         let d = tmp("detect");
         touch(&d, "bun.lock");
         touch(&d, "apps/web/next.config.mjs");
         touch(&d, "Cargo.toml");
-        assert_eq!(detect(&d), ["next", "node-bun", "rust-cargo"]);
+        assert_eq!(detect_in(&Markers::Dir(&d)), ["next", "node-bun", "rust-cargo"]);
         let e = tmp("detect-empty");
-        assert!(detect(&e).is_empty());
+        assert!(detect_in(&Markers::Dir(&e)).is_empty());
         // Markers inside node_modules do not count.
         touch(&e, "node_modules/x/next.config.js");
-        assert!(detect(&e).is_empty());
+        assert!(detect_in(&Markers::Dir(&e)).is_empty());
     }
 
     #[test]
@@ -561,18 +656,18 @@ mod tests {
         touch(&d, "bun.lock");
         touch(&d, "next.config.js");
         let req = vec!["auto".to_string()];
-        let (names, items, stores) = resolve(&req, Some(&d), &[], &[]).unwrap();
+        let (names, items, stores) = resolve(&req, Some(&Markers::Dir(&d)), &[], &[]).unwrap();
         assert_eq!(names, ["next", "node-bun"]);
         let n: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(n, ["next-dev-cache", "next-build-cache", "next-dev-output", "node_modules"]);
+        assert_eq!(n, ["next-dev-cache", "next-build-cache", "next-dev-output", "next-build-output", "node_modules"]);
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].warn_below, Some(1 << 30));
 
         let store = DiskStore { name: "bun-cache".into(), path: "/x".into(), warn_below: None, prune: None };
         let proj = [item("next-dev-cache", &["custom"], false), item("next-build-cache", &[], true), item("extra", &["e"], false)];
-        let (_, items, stores) = resolve(&req, Some(&d), &proj, std::slice::from_ref(&store)).unwrap();
+        let (_, items, stores) = resolve(&req, Some(&Markers::Dir(&d)), &proj, std::slice::from_ref(&store)).unwrap();
         let n: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(n, ["next-dev-cache", "next-dev-output", "node_modules", "extra"]);
+        assert_eq!(n, ["next-dev-cache", "next-dev-output", "next-build-output", "node_modules", "extra"]);
         assert_eq!(items[0].paths, ["custom"]);
         assert_eq!(stores, vec![store]);
     }

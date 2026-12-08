@@ -21,3 +21,18 @@ name = "next-dev-output"
 kind = "output"
 paths = [".next/dev", "*/.next/dev", "*/*/.next/dev"]
 clean_after = "7d"
+
+# `next build` output: rebuilt by the next build. Only where the build left its BUILD_ID, so a
+# folder that merely shares a name is not touched. Covers the bulk of a production build
+# (server bundles and static assets); the small manifests beside them stay with the worktree.
+[[disk.item]]
+name = "next-build-output"
+kind = "output"
+paths = [
+  ".next/server", "*/.next/server", "*/*/.next/server",
+  ".next/static", "*/.next/static", "*/*/.next/static",
+  ".next/standalone", "*/.next/standalone", "*/*/.next/standalone",
+  ".next/types", "*/.next/types", "*/*/.next/types",
+]
+next_to = ["BUILD_ID"]
+clean_after = "7d"
