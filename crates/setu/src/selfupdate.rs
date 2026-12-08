@@ -12,6 +12,10 @@ use std::time::Duration;
 /// (`KeepAlive` / `SuccessfulExit = false`). 75 is EX_TEMPFAIL.
 pub const RESTART_EXIT_CODE: i32 = 75;
 
+/// Set while `brew upgrade` runs, from the daily check or the app's Check for Updates: one at a
+/// time, and the daemon never restarts itself under a running brew.
+pub static UPGRADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// How often the daemon's maintenance tick runs (upgrade check, pending Setu.app update). Once a
 /// minute; `SETU_MAINTENANCE_SECS` shortens it for tests and sandboxes.
 pub fn maintenance_every() -> Duration {
@@ -111,7 +115,9 @@ pub fn record_check(now: u64) {
 pub fn upgrade_via(brew: &Path) -> anyhow::Result<String> {
     let run = |args: &[&str]| {
         let mut c = std::process::Command::new(brew);
-        c.args(args).env("HOMEBREW_NO_ENV_HINTS", "1").env("HOMEBREW_NO_INSTALL_CLEANUP", "1");
+        // HOMEBREW_NO_ASK: newer Homebrew asks before upgrading, and there is no terminal here to
+        // answer, so without it the upgrade is declined. Older Homebrew ignores it.
+        c.args(args).env("HOMEBREW_NO_ENV_HINTS", "1").env("HOMEBREW_NO_INSTALL_CLEANUP", "1").env("HOMEBREW_NO_ASK", "1");
         crate::worktree::exec(c, Duration::from_secs(600)).map_err(|e| anyhow::anyhow!("brew {}: {e}", args.join(" ")))
     };
     run(&["update", "--quiet"])?;
@@ -178,6 +184,20 @@ mod tests {
         assert_ne!(RESTART_EXIT_CODE, 0);
         let plist = crate::setup::plist(Path::new("/b/setu"), "/usr/bin", Path::new("/l"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
+    }
+
+    /// Homebrew asks before upgrading by default, and the daemon has no terminal to answer: without
+    /// HOMEBREW_NO_ASK the upgrade is declined and the daily check silently does nothing.
+    #[test]
+    fn brew_is_told_not_to_ask() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("noask");
+        let log = d.join("calls");
+        let brew = d.join("brew");
+        std::fs::write(&brew, format!("#!/bin/sh\necho \"$* ask=${{HOMEBREW_NO_ASK:-unset}}\" >> {}\necho \"Upgrading setu\"\n", log.display())).unwrap();
+        std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(upgrade_via(&brew).unwrap(), "Upgrading setu");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "update --quiet ask=1\nupgrade setu ask=1\n");
     }
 
     #[test]

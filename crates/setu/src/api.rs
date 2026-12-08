@@ -125,6 +125,22 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
         "env.summary" => blocking(d, |d| Ok(d.env_summary())).await,
         // Settings (`settings.rs`) read and write config.toml. Agents may read them, never write:
         // several guard deletion (claim expiry, archive limits and retention).
+        // Setu.app updates: what is ready, restart into it (the app quits itself after this
+        // returns), and a Homebrew upgrade now. Agents may read the status, never act.
+        "app.status" => Ok(tokio::task::spawn_blocking(crate::daemon::app_status).await?),
+        "app.restart" => {
+            if actor(req) == "mcp" {
+                bail!("agents cannot restart Setu.app; ask the user to choose Restart to Update");
+            }
+            let auto = req.get("auto").and_then(Value::as_bool).unwrap_or(false);
+            tokio::task::spawn_blocking(move || crate::daemon::app_restart(auto)).await?
+        }
+        "update.check" => {
+            if actor(req) == "mcp" {
+                bail!("agents cannot update Setu; ask the user to choose Check for Updates");
+            }
+            crate::prio::spawn_blocking(crate::daemon::update_check).await?
+        }
         "git.herds" => {
             let d2 = d.clone();
             let herds = tokio::task::spawn_blocking(move || d2.git_herds(false)).await?;

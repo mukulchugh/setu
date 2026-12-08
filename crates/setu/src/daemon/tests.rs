@@ -1786,3 +1786,22 @@ async fn only_the_user_applies_a_plan_and_only_the_current_fresh_one() {
     assert!(format!("{:#}", f.d.autoremove_apply("0ld000").await.unwrap_err()).contains("older than a day"));
     assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn app_update_commands_refuse_agents_and_explain_what_is_missing() {
+    let (_sb, d, _k, _port, _wt) = web_fixture();
+    let st = crate::api::handle(&d, &json!({ "cmd": "app.status", "actor": "app" })).await.unwrap();
+    for key in ["bundled", "installed", "ready", "auto_restart", "failed"] {
+        assert!(st.get(key).is_some(), "app.status has {key}: {st}");
+    }
+    assert_eq!(st["auto_restart"], true, "on by default");
+    for cmd in ["app.restart", "update.check"] {
+        let e = crate::api::handle(&d, &json!({ "cmd": cmd, "actor": "mcp" })).await.unwrap_err().to_string();
+        assert!(e.contains("agents cannot"), "{cmd}: {e}");
+    }
+    // The test binary has no bundled app and is not a Homebrew install.
+    let e = crate::api::handle(&d, &json!({ "cmd": "app.restart", "actor": "app" })).await.unwrap_err().to_string();
+    assert!(e.contains("no newer Setu.app"), "{e}");
+    let e = crate::api::handle(&d, &json!({ "cmd": "update.check", "actor": "app" })).await.unwrap_err().to_string();
+    assert!(e.contains("not installed with Homebrew"), "{e}");
+}

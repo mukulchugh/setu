@@ -56,6 +56,11 @@ final class Store {
     var refusal: Refusal?
     var projects: [ProjectInfo] = []
     var removed: [RemovedRun] = []
+    /// A newer Setu.app waits to be restarted into; nil when there is none.
+    var updateReady: String?
+    /// Why the last restart into `updateReady` went wrong.
+    var updateFailure: String?
+    var checkingForUpdates = false
 
     @ObservationIgnored let daemon = Daemon()
     @ObservationIgnored private var poller: Task<Void, Never>?
@@ -67,6 +72,9 @@ final class Store {
     @ObservationIgnored private var diskSeq = 0
     /// Bumped when the window closes; replies that started before it are dropped.
     @ObservationIgnored private var windowEpoch = 0
+    /// Versions a restart was already asked for: an automatic one is tried once per version.
+    @ObservationIgnored private var askedRestart: Set<String> = []
+    @ObservationIgnored private var lastUpdateLook = Date.distantPast
 
     var upCount: Int { daemonUp ? runs.filter(\.isUp).count : 0 }
     var failingChecks: Int { checks?.filter { !$0.ok }.count ?? 0 }
@@ -105,7 +113,10 @@ final class Store {
 
     func setMenuVisible(_ v: Bool) {
         menuVisible = v
-        if v { nudge() }
+        if v {
+            nudge()
+            Task { await refreshUpdate(force: true) }
+        }
     }
 
     // MARK: polling
@@ -146,6 +157,48 @@ final class Store {
         }
         loaded = true
         runSelection.formIntersection(Set(runs.map(\.id)))
+        if daemonUp { await refreshUpdate() }
+    }
+
+    // MARK: updates
+
+    /// Is a newer Setu.app waiting? Looked up at most once a minute (and when the menu opens).
+    /// With nothing of Setu's on screen and `update.restart_app` on, restart into it right away.
+    func refreshUpdate(force: Bool = false) async {
+        guard force || Date().timeIntervalSince(lastUpdateLook) >= 60 else { return }
+        lastUpdateLook = Date()
+        guard let s: AppUpdateStatus = try? await daemon.call(request("app.status"), timeout: 5) else { return }
+        let own = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let installedPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Setu.app").path
+        let offer = updateOffer(s, ownVersion: own, ownPath: Bundle.main.bundlePath, installedPath: installedPath)
+        updateReady = offer
+        updateFailure = s.failed.flatMap { $0.version == offer ? $0.why : nil }
+        let anythingOpen = visible || NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
+        if restartsOnItsOwn(offer: offer, status: s, anythingOpen: anythingOpen, asked: askedRestart) {
+            await restartToUpdate(auto: true)
+        }
+    }
+
+    /// Ask the daemon to replace this app and open it again, then quit so it can.
+    func restartToUpdate(auto: Bool = false) async {
+        guard let v = updateReady else { return }
+        askedRestart.insert(v)
+        do {
+            let _: RestartAccepted = try await daemon.call(request("app.restart", ["auto": auto]), timeout: 10)
+            NSApp.terminate(nil)
+        } catch {
+            if !auto { alertMessage = (error as? LocalizedError)?.errorDescription ?? "Could not restart Setu." }
+        }
+    }
+
+    /// `brew upgrade setu` now (Homebrew installs). The new version is then offered as a restart.
+    func checkForUpdates() async {
+        checkingForUpdates = true
+        defer { checkingForUpdates = false }
+        if let r: UpdateCheck = await work({ try await daemon.call(request("update.check"), timeout: 1_200) }) {
+            alertMessage = updateCheckSummary(r)
+        }
+        await refreshUpdate(force: true)
     }
 
     // MARK: work

@@ -1,11 +1,18 @@
 //! `setu app [install|path|uninstall]`: put the Setu.app that ships next to the binary into
 //! `~/Applications`. Release archives carry `Setu.app` beside `setu`; Homebrew leaves it in
-//! `<prefix>/share/setu/Setu.app`. Setu never opens or quits the app: an install over a running
-//! copy is refused, and the user quits it first.
+//! `<prefix>/share/setu/Setu.app`. An install over a running copy is refused. Setu never quits the
+//! app; the one time it opens it is [`restart_into_update`], which the app asks for and which runs
+//! only after the app has quit itself.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// One copy at a time in this process: the daemon's periodic update and a restart the app asked
+/// for both install, and their temporary names are per process.
+static INSTALLING: Mutex<()> = Mutex::new(());
 
 const APP: &str = "Setu.app";
 
@@ -57,10 +64,20 @@ fn missing_bundle() -> anyhow::Error {
 }
 
 fn quit_first(installed: &Path) -> anyhow::Error {
-    anyhow!("{} is running; quit Setu.app, then run this again (setu never closes it for you)", installed.display())
+    anyhow!("{} is running; quit Setu.app (or choose Restart to Update in its menu), then run this again", installed.display())
+}
+
+fn one_install() -> std::sync::MutexGuard<'static, ()> {
+    INSTALLING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn install(ctx: &Ctx) -> Result<String> {
+    let _one = one_install();
+    install_locked(ctx)
+}
+
+/// `install` for a caller already holding `INSTALLING` (it checked versions under the same lock).
+fn install_locked(ctx: &Ctx) -> Result<String> {
     let src = ctx.bundled.as_ref().ok_or_else(missing_bundle)?;
     let dest = ctx.installed();
     if dest.exists() && (ctx.running)(&dest) {
@@ -130,7 +147,7 @@ pub fn doctor_status(bundled: Option<&Path>, home: &Path, running: &dyn Fn(&Path
     Some(match (installed.exists(), version(&installed)) {
         (false, _) => ("not installed".into(), format!("bundled {bv}; run `setu app` to install it")),
         (true, Some(iv)) if iv == bv => ("up to date".into(), format!("installed {iv}, bundled {bv}")),
-        (true, iv) if running(&installed) && is_newer(&bv, iv.as_deref()) => ("update pending".into(), "quit Setu to finish".into()),
+        (true, iv) if running(&installed) && is_newer(&bv, iv.as_deref()) => ("update pending".into(), "choose Restart to Update in Setu's menu, or quit Setu, to finish".into()),
         (true, iv) => ("update available".into(), format!("installed {}, bundled {bv}; run `setu app` to update", iv.unwrap_or_else(|| "unknown".into()))),
     })
 }
@@ -162,8 +179,10 @@ pub enum AutoUpdate {
 }
 
 /// Daemon-side upgrade of an already installed Setu.app: only when the bundled version is newer, and
-/// never while the app runs (setu never quits or opens it).
+/// never while the app runs (never quits or opens it; the app asks for that itself).
 pub fn auto_update(ctx: &Ctx) -> AutoUpdate {
+    // Checked and copied under one lock: a restart to update may have just replaced and reopened it.
+    let _one = one_install();
     let (Some(bundled), dest) = (ctx.bundled.as_ref(), ctx.installed()) else { return AutoUpdate::Nothing };
     if !dest.exists() {
         return AutoUpdate::Nothing;
@@ -175,10 +194,102 @@ pub fn auto_update(ctx: &Ctx) -> AutoUpdate {
     if (ctx.running)(&dest) {
         return AutoUpdate::Pending;
     }
-    match install(ctx) {
+    match install_locked(ctx) {
         Ok(_) => AutoUpdate::Updated(bv),
         Err(e) => AutoUpdate::Failed(format!("{e:#}")),
     }
+}
+
+/// The bundled and installed app versions, read fresh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub bundled: Option<String>,
+    pub installed: Option<String>,
+}
+
+impl Status {
+    /// The version a restart would move the installed app to, if any.
+    pub fn ready(&self) -> Option<&str> {
+        let installed = self.installed.as_deref()?;
+        self.bundled.as_deref().filter(|b| is_newer(b, Some(installed)))
+    }
+}
+
+pub fn status(ctx: &Ctx) -> Status {
+    let installed = ctx.installed();
+    Status { bundled: ctx.bundled.as_deref().and_then(version), installed: installed.exists().then(|| version(&installed).unwrap_or_else(|| "unknown".into())) }
+}
+
+/// How [`restart_into_update`] waits and how it opens the app (a seam: tests never launch one).
+pub struct Restart<'a> {
+    /// How long the app may take to quit.
+    pub wait: Duration,
+    pub poll: Duration,
+    pub open: &'a dyn Fn(&Path) -> Result<()>,
+}
+
+/// `open` on the installed bundle. `$SETU_APP_OPEN` replaces `open` (a test seam: e2e scripts
+/// record the call instead of launching anything).
+pub fn open_app(app: &Path) -> Result<()> {
+    let opener = std::env::var_os("SETU_APP_OPEN").filter(|o| !o.is_empty()).unwrap_or_else(|| "/usr/bin/open".into());
+    // -g: in the background, so an automatic restart never takes the keyboard from another app.
+    let st = Command::new(opener).arg("-g").arg(app).status().context("running open")?;
+    if !st.success() {
+        bail!("open {} failed", app.display());
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Restarted {
+    /// The app was still running when the wait ran out: nothing was changed or opened.
+    StillRunning,
+    /// The app was reopened; `updated_to` is set when it was replaced first, `error` when the
+    /// replacement failed (the old app was reopened).
+    Done { updated_to: Option<String>, error: Option<String> },
+    /// The app was replaced (or not) but could not be opened again.
+    OpenFailed(String),
+}
+
+/// Restart to update, asked for by the app, which quits itself once the daemon accepts: wait for
+/// the installed app to stop, replace it when the bundled one is newer, and open it again. The
+/// app is reopened even when the replacement fails, so the user is never left without it. Blocking.
+pub fn restart_into_update(ctx: &Ctx, r: &Restart) -> Restarted {
+    let dest = ctx.installed();
+    let until = Instant::now() + r.wait;
+    while (ctx.running)(&dest) {
+        if Instant::now() >= until {
+            return Restarted::StillRunning;
+        }
+        std::thread::sleep(r.poll);
+    }
+    let (mut updated_to, mut error) = (None, None);
+    {
+        // Checked and copied under one lock, so the daemon's periodic update never copies again.
+        let _one = one_install();
+        if let Some(v) = status(ctx).ready().map(str::to_string) {
+            match install_locked(ctx) {
+                Ok(_) => updated_to = Some(v),
+                Err(e) => error = Some(format!("{e:#}")),
+            }
+        }
+    }
+    match (r.open)(&dest) {
+        Ok(()) => Restarted::Done { updated_to, error },
+        Err(e) => Restarted::OpenFailed(format!("{e:#}")),
+    }
+}
+
+/// Guard for restart to update: an automatic restart (the app found no window open) is tried
+/// once per bundled version, so a replacement that keeps failing never restarts the app over and
+/// over. The user's own click is always allowed.
+pub fn claim_restart(tried: &Mutex<Option<String>>, version: &str, auto: bool) -> Result<()> {
+    let mut t = tried.lock().unwrap_or_else(|e| e.into_inner());
+    if auto && t.as_deref() == Some(version) {
+        bail!("an automatic restart to {version} was already tried; choose Restart to Update to try again");
+    }
+    *t = Some(version.to_string());
+    Ok(())
 }
 
 /// `setu app [install|path|uninstall]`
@@ -198,6 +309,7 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::time::Duration;
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("setu-app-{tag}-{}", std::process::id()));
@@ -258,7 +370,7 @@ mod tests {
         };
         let ctx = Ctx { home: home.clone(), bundled: Some(src), running: &yes };
         let e = install(&ctx).unwrap_err().to_string();
-        assert!(e.contains("is running") && e.contains("quit Setu.app"), "{e}");
+        assert!(e.contains("is running") && e.contains("quit Setu.app") && e.contains("Restart to Update"), "{e}");
         assert_eq!(asked.take().as_deref(), Some(dest.as_path()), "the running check is by the installed bundle's path");
         assert_eq!(std::fs::read_to_string(dest.join("Contents/MacOS/Setu")).unwrap(), "old");
         assert!(uninstall(&ctx).unwrap_err().to_string().contains("is running"));
@@ -333,13 +445,124 @@ mod tests {
         assert_eq!(auto_update(&ctx), AutoUpdate::Pending);
         assert_eq!(marker(&dest), "old");
         let (state, detail) = doctor_status(Some(&src), &home, &probe).unwrap();
-        assert_eq!((state.as_str(), detail.as_str()), ("update pending", "quit Setu to finish"));
+        assert_eq!((state.as_str(), detail.as_str()), ("update pending", "choose Restart to Update in Setu's menu, or quit Setu, to finish"));
 
         // the app quit: the next try updates it, and then there is nothing left to do
         running.set(false);
         assert_eq!(auto_update(&ctx), AutoUpdate::Updated("0.2.0".into()));
         assert_eq!(marker(&dest), "new");
         assert_eq!(auto_update(&ctx), AutoUpdate::Nothing);
+    }
+
+    fn restart_opts<'a>(wait_ms: u64, open: &'a dyn Fn(&Path) -> Result<()>) -> Restart<'a> {
+        Restart { wait: Duration::from_millis(wait_ms), poll: Duration::from_millis(5), open }
+    }
+
+    #[test]
+    fn restart_waits_for_the_app_to_quit_then_installs_and_reopens_it() {
+        let d = tmp("restart");
+        let src = fake_app(&d.join("pkg"), "0.2.0", "new");
+        let home = d.join("home");
+        let dest = fake_app(&home.join("Applications"), "0.1.0", "old");
+        // still running for the first few looks, as an app that is quitting
+        let looks = Cell::new(0);
+        let quitting = |_: &Path| {
+            looks.set(looks.get() + 1);
+            looks.get() < 4
+        };
+        let opened = std::cell::RefCell::new(Vec::new());
+        let open = |p: &Path| -> Result<()> {
+            opened.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        };
+        let ctx = Ctx { home: home.clone(), bundled: Some(src), running: &quitting };
+        assert_eq!(restart_into_update(&ctx, &restart_opts(2_000, &open)), Restarted::Done { updated_to: Some("0.2.0".into()), error: None });
+        assert_eq!(std::fs::read_to_string(dest.join("Contents/MacOS/Setu")).unwrap(), "new");
+        assert_eq!(*opened.borrow(), [dest.clone()], "the installed app is opened once, after the swap");
+        // The daemon's periodic update that ran next finds nothing newer and copies nothing.
+        std::fs::write(dest.join("Contents/MacOS/Setu"), "reopened").unwrap();
+        assert_eq!(auto_update(&ctx), AutoUpdate::Nothing);
+        assert_eq!(std::fs::read_to_string(dest.join("Contents/MacOS/Setu")).unwrap(), "reopened");
+    }
+
+    #[test]
+    fn restart_touches_nothing_while_the_app_keeps_running() {
+        let d = tmp("restart-stuck");
+        let src = fake_app(&d.join("pkg"), "0.2.0", "new");
+        let home = d.join("home");
+        let dest = fake_app(&home.join("Applications"), "0.1.0", "old");
+        let yes = |_: &Path| true;
+        let opened = Cell::new(false);
+        let open = |_: &Path| -> Result<()> {
+            opened.set(true);
+            Ok(())
+        };
+        let ctx = Ctx { home, bundled: Some(src), running: &yes };
+        assert_eq!(restart_into_update(&ctx, &restart_opts(40, &open)), Restarted::StillRunning);
+        assert_eq!(std::fs::read_to_string(dest.join("Contents/MacOS/Setu")).unwrap(), "old");
+        assert!(!opened.get(), "a second copy is never opened beside a running one");
+    }
+
+    #[test]
+    fn restart_reopens_the_old_app_when_the_install_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("restart-fail");
+        let src = fake_app(&d.join("pkg"), "0.2.0", "new");
+        let home = d.join("home");
+        let apps = home.join("Applications");
+        let dest = fake_app(&apps, "0.1.0", "old");
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let no = |_: &Path| false;
+        let opened = std::cell::RefCell::new(Vec::new());
+        let open = |p: &Path| -> Result<()> {
+            opened.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        };
+        let ctx = Ctx { home, bundled: Some(src), running: &no };
+        let got = restart_into_update(&ctx, &restart_opts(100, &open));
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Restarted::Done { updated_to: None, error: Some(e) } = &got else { panic!("{got:?}") };
+        assert!(e.contains("could not copy") || e.contains("Permission denied"), "{e}");
+        assert_eq!(std::fs::read_to_string(dest.join("Contents/MacOS/Setu")).unwrap(), "old");
+        assert_eq!(*opened.borrow(), [dest], "the user is never left without the app");
+    }
+
+    #[test]
+    fn restart_with_nothing_newer_just_reopens() {
+        let d = tmp("restart-same");
+        let src = fake_app(&d.join("pkg"), "0.1.0", "same");
+        let home = d.join("home");
+        let dest = fake_app(&home.join("Applications"), "0.1.0", "old");
+        let no = |_: &Path| false;
+        let open_err = |_: &Path| -> Result<()> { bail!("open failed") };
+        let ctx = Ctx { home, bundled: Some(src), running: &no };
+        assert_eq!(restart_into_update(&ctx, &restart_opts(100, &open_err)), Restarted::OpenFailed("open failed".into()));
+        assert_eq!(std::fs::read_to_string(dest.join("Contents/MacOS/Setu")).unwrap(), "old", "same version: no copy");
+    }
+
+    #[test]
+    fn status_reports_an_update_only_when_the_bundled_app_is_newer() {
+        let d = tmp("status");
+        let src = fake_app(&d.join("pkg"), "0.2.0", "new");
+        let home = d.join("home");
+        let no = |_: &Path| false;
+        let ctx = Ctx { home: home.clone(), bundled: Some(src), running: &no };
+        let s = status(&ctx);
+        assert_eq!((s.bundled.as_deref(), s.installed.as_deref(), s.ready()), (Some("0.2.0"), None, None), "not installed: nothing to restart into");
+        fake_app(&home.join("Applications"), "0.1.0", "old");
+        assert_eq!(status(&ctx).ready(), Some("0.2.0"));
+        fake_app(&home.join("Applications"), "0.2.0", "cur");
+        assert_eq!(status(&ctx).ready(), None);
+    }
+
+    #[test]
+    fn an_automatic_restart_is_tried_once_per_version_and_a_click_always_may() {
+        let tried = Mutex::new(None);
+        assert!(claim_restart(&tried, "0.2.0", true).is_ok());
+        let e = claim_restart(&tried, "0.2.0", true).unwrap_err().to_string();
+        assert!(e.contains("already tried"), "{e}");
+        assert!(claim_restart(&tried, "0.2.0", false).is_ok(), "the user's own click is never refused");
+        assert!(claim_restart(&tried, "0.3.0", true).is_ok(), "a newer version gets its own try");
     }
 
     #[test]

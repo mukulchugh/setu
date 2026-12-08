@@ -409,8 +409,10 @@ struct CleanReport: Decodable, Sendable {
     var failed: Int
     /// Folders kept because a run, a claim or a process is using them, or a safety check failed.
     var kept: Int
-    init(freedBytes: Int64, removed: Int, failed: Int, kept: Int) {
-        (self.freedBytes, self.removed, self.failed, self.kept) = (freedBytes, removed, failed, kept)
+    /// Of `kept`, the ones git does not ignore: they may be files someone made.
+    var keptUnignored: Int
+    init(freedBytes: Int64, removed: Int, failed: Int, kept: Int, keptUnignored: Int = 0) {
+        (self.freedBytes, self.removed, self.failed, self.kept, self.keptUnignored) = (freedBytes, removed, failed, kept, keptUnignored)
     }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -420,25 +422,32 @@ struct CleanReport: Decodable, Sendable {
         removed = items.count - failed
         let blocked: [CleanedItem] = c.val(.blocked, [])
         kept = blocked.count
+        keptUnignored = blocked.filter { $0.reason?.hasPrefix("git does not ignore") == true }.count
     }
     enum CodingKeys: String, CodingKey { case freedBytes = "freed_bytes", items, blocked }
 }
 
 /// One line for "Free Space Now".
 func purgeSummary(_ r: CleanReport) -> String {
-    if r.removed == 0, r.failed == 0 {
-        return r.kept == 0
-            ? "Nothing to free: no idle worktree has build output or caches."
-            : "Nothing freed. \(r.kept) kept because something is using them."
+    var kept = ""
+    let busy = r.kept - r.keptUnignored
+    if busy > 0 { kept += " \(busy) kept because something is using them." }
+    if r.keptUnignored == 1 {
+        kept += " 1 kept because git does not ignore it, so it may be files someone made."
+    } else if r.keptUnignored > 1 {
+        kept += " \(r.keptUnignored) kept because git does not ignore them, so they may be files someone made."
     }
-    var s = "Freed \(humanBytes(UInt64(max(0, r.freedBytes)))) from \(r.removed) folder\(r.removed == 1 ? "" : "s")."
-    if r.kept > 0 { s += " \(r.kept) kept because something is using them." }
+    if r.removed == 0, r.failed == 0 {
+        return r.kept == 0 ? "Nothing to free: no idle worktree has build output or caches." : "Nothing freed." + kept
+    }
+    var s = "Freed \(humanBytes(UInt64(max(0, r.freedBytes)))) from \(r.removed) folder\(r.removed == 1 ? "" : "s")." + kept
     if r.failed > 0 { s += " \(r.failed) could not be removed." }
     return s
 }
 
 struct CleanedItem: Decodable, Sendable {
     var error: String?
+    var reason: String?
 }
 
 /// One `setu doctor --json` row.

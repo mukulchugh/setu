@@ -33,6 +33,8 @@ mod logs;
 mod disk_cmds;
 mod usage_cmds;
 mod git_cmds;
+mod app_cmds;
+pub(crate) use app_cmds::{app_restart, app_status, update_check};
 mod worktrees;
 mod autoremove_cmds;
 #[cfg(test)]
@@ -1228,7 +1230,7 @@ pub async fn run() -> Result<i32> {
     let maint_every = crate::selfupdate::maintenance_every();
     // Self-upgrade: only a daemon Homebrew started (the watched opt link), never a sandbox.
     let brew = watch.as_ref().and_then(|w| crate::selfupdate::brew_for(w.path())).filter(|_| std::env::var_os("SETU_HOME").is_none());
-    let upgrading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upgrading = &crate::selfupdate::UPGRADING;
     let started = std::time::Instant::now();
     let mut maint = tokio::time::interval_at(tokio::time::Instant::now() + maint_every, maint_every);
     let mut exit_code = 0;
@@ -1378,13 +1380,12 @@ pub async fn run() -> Result<i32> {
                     if cfg.update.auto && started.elapsed() >= Duration::from_secs(600) && crate::selfupdate::upgrade_due(crate::selfupdate::last_check(), now, every) {
                         crate::selfupdate::record_check(now);
                         upgrading.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let flag = upgrading.clone();
                         crate::prio::spawn_blocking(move || {
                             match crate::selfupdate::upgrade_via(&brew) {
                                 Ok(last) => eprintln!("setu daemon: auto-update checked ({last})"),
                                 Err(e) => eprintln!("setu daemon: auto-update failed: {e:#}"),
                             }
-                            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                            crate::selfupdate::UPGRADING.store(false, std::sync::atomic::Ordering::SeqCst);
                         });
                     }
                 }
