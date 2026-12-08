@@ -98,7 +98,7 @@ struct SetuApp: App {
         }
 
         Settings {
-            SetupView().environment(store).frame(width: 640, height: 300).tint(Brand.iris)
+            SettingsView().environment(store).frame(width: 620, height: 560).tint(Brand.iris)
         }
     }
 

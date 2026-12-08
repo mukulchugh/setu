@@ -713,7 +713,7 @@ fn a_half_deleted_checkout_also_resumes_on_the_fallback_path() {
 #[test]
 fn a_sweep_deletes_every_tree_even_with_more_trees_than_deleters() {
     let f = fx("rmsweepmany");
-    let n = TRASH_DELETERS * 2 + 1;
+    let n = crate::settings::trash_deleters() * 2 + 1;
     for i in 0..n {
         fs::create_dir_all(trash_root(&f.repo).join(format!("old-{i}/deep/er"))).unwrap();
         fs::write(trash_root(&f.repo).join(format!("old-{i}/deep/er/file")), "x").unwrap();

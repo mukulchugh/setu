@@ -80,6 +80,8 @@ mod recipes;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod selfupdate;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
+mod settings;
+#[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod setup;
 #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
 mod state;

@@ -112,12 +112,12 @@ pub fn git(dir: &Path, args: &[&str], timeout: Duration) -> std::result::Result<
 }
 
 pub(super) fn git_ok(dir: &Path, args: &[&str]) -> Result<Out> {
-    git(dir, args, GIT_QUICK).map_err(|e| anyhow!("git {}: {e}", args.first().copied().unwrap_or("")))
+    git(dir, args, crate::settings::git_quick_timeout()).map_err(|e| anyhow!("git {}: {e}", args.first().copied().unwrap_or("")))
 }
 
 /// True/false for a `rev-parse --verify`-style probe; an unknown outcome is an error.
 pub(super) fn git_probe(dir: &Path, args: &[&str]) -> Result<bool> {
-    match git(dir, args, GIT_QUICK) {
+    match git(dir, args, crate::settings::git_quick_timeout()) {
         Ok(_) => Ok(true),
         Err(ExecError::Failed { code: Some(1) | Some(128), .. }) => Ok(false),
         Err(e) => bail!("git {}: {e}", args.first().copied().unwrap_or("")),

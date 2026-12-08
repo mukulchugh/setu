@@ -1,4 +1,5 @@
-//! Global settings: `~/.config/setu/config.toml` (proxy port, captured login PATH, DNS port).
+//! Global settings: `~/.config/setu/config.toml` (proxy port, captured login PATH, DNS port, ...).
+//! `settings.rs` lists every key with its bounds; the tunables it adds are read through it.
 
 use crate::paths;
 use anyhow::{anyhow, bail, Context, Result};
@@ -35,11 +36,15 @@ pub struct GlobalConfig {
     pub update: UpdateCfg,
     /// `[heavy]`: machine-wide slots for `setu heavy -- <cmd>`.
     pub heavy: HeavyCfg,
+    /// Every other key (the `[runs]`, `[worktrees]`, `[cleanup]` and `[claims]` tables that
+    /// `settings.rs` reads), kept as written so a save from `setu setup` never drops them.
+    #[serde(flatten)]
+    pub other: toml::Table,
 }
 
 impl Default for GlobalConfig {
     fn default() -> Self {
-        GlobalConfig { proxy_port: None, path: None, path_captured_at: None, dns_port: 15353, auto_remove: AutoRemoveCfg::default(), stop_runs_on_exit: false, update: UpdateCfg::default(), heavy: HeavyCfg::default() }
+        GlobalConfig { proxy_port: None, path: None, path_captured_at: None, dns_port: 15353, auto_remove: AutoRemoveCfg::default(), stop_runs_on_exit: false, update: UpdateCfg::default(), heavy: HeavyCfg::default(), other: toml::Table::new() }
     }
 }
 
@@ -108,15 +113,21 @@ impl GlobalConfig {
         Self::load_from(&config_path())
     }
 
-    #[allow(dead_code)] // used by the app's settings (slice 6)
     pub fn save(&self) -> Result<()> {
         self.save_to(&config_path())
     }
 
-    /// Missing file gives defaults; a corrupt file is an error.
+    /// Missing file gives defaults; a corrupt file is an error; a value out of bounds gives its default.
     pub fn load_from(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display())),
+            Ok(s) => {
+                #[allow(unused_mut)]
+                let mut c: Self = toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+                // Out-of-bounds values fall back to their defaults (settings.rs), as doctor reports.
+                #[cfg(all(unix, feature = "runtime", not(feature = "inspect-only")))]
+                crate::settings::sanitize(&mut c, &s);
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(anyhow!(e).context(format!("reading {}", path.display()))),
         }
@@ -248,6 +259,21 @@ mod tests {
         c.save_to(&p).unwrap();
         assert_eq!(GlobalConfig::load_from(&p).unwrap(), c);
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_tables_only_settings_reads() {
+        let d = tmp("keep");
+        let p = d.join("config.toml");
+        std::fs::write(&p, "[runs]\nstop_grace = \"10s\"\n\n[cleanup]\narchive_keep = \"60d\"\n").unwrap();
+        let mut c = GlobalConfig::load_from(&p).unwrap();
+        c.path = Some("/a:/b".into());
+        c.save_to(&p).unwrap();
+        let t: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(t["runs"]["stop_grace"].as_str(), Some("10s"));
+        assert_eq!(t["cleanup"]["archive_keep"].as_str(), Some("60d"));
+        assert_eq!(t["path"].as_str(), Some("/a:/b"));
     }
 
     #[cfg(windows)]

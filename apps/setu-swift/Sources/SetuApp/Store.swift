@@ -174,6 +174,29 @@ final class Store {
         }
     }
 
+    /// The launch agent's label (`setup::LABEL` in the daemon).
+    let daemonLabel = "dev.setu.daemon"
+
+    /// Restart the daemon through launchd so settings read at startup apply. Runs stay up
+    /// (unless `stop_runs_on_exit` is on) and the new daemon adopts them.
+    /// Returns why it could not, or nil.
+    func restartDaemon() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["kickstart", "-k", "gui/\(getuid())/\(daemonLabel)"]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch {
+            return "Could not restart Setu. Run: launchctl kickstart -k gui/\(getuid())/\(daemonLabel)"
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            await refresh()
+        }
+        return nil
+    }
+
     func addWorktree() async {
         guard let url = await choose(files: false, message: "Choose a worktree folder to start") else { return }
         _ = await work { () -> Ignored in try await daemon.call(request("up", ["path": url.path])) }

@@ -164,7 +164,7 @@ pub fn run_steps(steps: &[SetupStep], wt: &Path, env: &BTreeMap<String, String>,
         // Output goes straight to the log file, not through a pipe.
         cmd.stdin(Stdio::null()).stdout(Stdio::from(logf.try_clone()?)).stderr(Stdio::from(logf.try_clone()?)).process_group(0);
         let mut child = cmd.spawn().with_context(|| format!("starting setup step {}", st.name))?;
-        let deadline = Instant::now() + STEP_TIMEOUT;
+        let deadline = Instant::now() + crate::settings::setup_step_timeout();
         let ok = loop {
             match child.try_wait()? {
                 Some(s) => break s.success(),
@@ -219,7 +219,7 @@ pub fn create(
     if std::fs::symlink_metadata(&path).is_ok() {
         bail!("{} already exists", path.display());
     }
-    git(repo, &["fetch", "--all", "--prune", "--quiet"], GIT_SLOW).map_err(|e| anyhow!("fetch failed, refusing to branch from a stale base: {e}"))?;
+    git(repo, &["fetch", "--all", "--prune", "--quiet"], crate::settings::git_timeout()).map_err(|e| anyhow!("fetch failed, refusing to branch from a stale base: {e}"))?;
     for (p, b) in worktree_entries(repo)? {
         if b.as_deref() == Some(branch) {
             bail!("branch {branch} is already checked out at {}; use `setu up` there", p.display());
@@ -229,7 +229,7 @@ pub fn create(
         }
     }
     let probe_dir = pdir.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/")).to_path_buf();
-    let floor = cfg.worktree.min_free.unwrap_or(DEFAULT_MIN_FREE);
+    let floor = cfg.worktree.min_free.unwrap_or(crate::settings::min_free());
     let free = disk::free_bytes(&probe_dir);
     if free < floor {
         bail!("only {} free on the volume; creating a worktree needs at least {} (set [worktree] min_free to change)", disk::human_bytes(free), disk::human_bytes(floor));
@@ -242,10 +242,10 @@ pub fn create(
     let base = if tracks_remote { format!("origin/{branch}") } else { resolve_base(repo, &cfg.worktree, from)? };
     let path_s = path.to_string_lossy().into_owned();
     let track = if tracks_remote { "--track" } else { "--no-track" };
-    git(repo, &["worktree", "add", track, "-b", branch, "--", &path_s, &base], GIT_SLOW).map_err(|e| anyhow!("git worktree add: {e}"))?;
+    git(repo, &["worktree", "add", track, "-b", branch, "--", &path_s, &base], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
     // The fork point lets auto-removal tell "merged" from "never had a commit of its own".
-    if let Ok(h) = git(&path, &["rev-parse", "HEAD"], GIT_QUICK) {
-        let _ = git(repo, &["config", "--local", &format!("branch.{branch}.setu-fork"), h.text().trim()], GIT_QUICK);
+    if let Ok(h) = git(&path, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()) {
+        let _ = git(repo, &["config", "--local", &format!("branch.{branch}.setu-fork"), h.text().trim()], crate::settings::git_quick_timeout());
     }
     let after = |e: anyhow::Error| e.context(format!("the worktree was created at {} but the next step failed; it is kept", path.display()));
     let mut warnings = link_files(cfg, &path).map_err(after)?;

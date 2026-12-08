@@ -150,7 +150,7 @@ impl Daemon {
         if !self.lock().state.runs.contains_key(&k) {
             bail!("unknown run {k}");
         }
-        let lines = lines.clamp(1, MAX_LOG_LINES);
+        let lines = lines.clamp(1, crate::settings::log_lines_max());
         let dir = paths::logs_dir().join(&k);
         let mut names: Vec<String> = match proc {
             Some(p) => {

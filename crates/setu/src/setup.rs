@@ -255,7 +255,13 @@ fn apply_steps(steps: &[Step], gcfg: &mut GlobalConfig, binary: &Path, layout: &
     for s in steps {
         match s.id.as_str() {
             "capture-path" => {
-                gcfg.path = Some(sys.login_path()?);
+                let path = sys.login_path()?;
+                // Capturing can take seconds: re-read the file so a setting changed meanwhile
+                // (Setu.app's Settings) is kept.
+                if let Ok(fresh) = GlobalConfig::load_from(&layout.config) {
+                    *gcfg = fresh;
+                }
+                gcfg.path = Some(path);
                 gcfg.path_captured_at = Some(now_secs());
                 gcfg.save_to(&layout.config)?;
             }

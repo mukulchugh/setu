@@ -135,7 +135,7 @@ pub struct RmCtx<'a> {
     pub db: &'a Db,
     pub force: bool,
     pub host: &'a dyn RmHost,
-    /// Refuse to archive more than this many bytes of ignored data; `None` means `ARCHIVE_MAX_BYTES`.
+    /// Refuse to archive more than this many bytes of ignored data; `None` means `settings::archive_max`.
     pub archive_cap: Option<u64>,
     /// Validated proof that the branch tip is integrated into a freshly fetched base (a merged
     /// pull request for exactly this head, or an offline merge-tree/cherry match). Arguments:
@@ -204,7 +204,7 @@ pub fn rm(ctx: &RmCtx) -> Result<RmOutcome> {
         // keep the new checkout forever (and count against auto-removal's daily cap). Treat it as a
         // fresh removal with the full guards. The old record is left as it is: a refusal persists
         // nothing, and the new removal's first save replaces it (`put_op_tx` upserts by run key).
-        Some(r) if r.step == Step::Done && ctx.worktree.is_dir() && git(ctx.worktree, &["rev-parse", "--show-toplevel"], GIT_QUICK).is_ok_and(|o| canon(Path::new(o.text().trim())) == canon(ctx.worktree)) => None,
+        Some(r) if r.step == Step::Done && ctx.worktree.is_dir() && git(ctx.worktree, &["rev-parse", "--show-toplevel"], crate::settings::git_quick_timeout()).is_ok_and(|o| canon(Path::new(o.text().trim())) == canon(ctx.worktree)) => None,
         other => other,
     };
     let mut rec = match existing {
@@ -231,8 +231,8 @@ pub fn rm(ctx: &RmCtx) -> Result<RmOutcome> {
             if !reasons.is_empty() {
                 return Err(Refused(reasons).into());
             }
-            let branch = git(ctx.worktree, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK).ok().map(|o| o.text().trim().to_string()).filter(|b| !b.is_empty());
-            let head = git(ctx.worktree, &["rev-parse", "HEAD"], GIT_QUICK).ok().map(|o| o.text().trim().to_string());
+            let branch = git(ctx.worktree, &["symbolic-ref", "--short", "-q", "HEAD"], crate::settings::git_quick_timeout()).ok().map(|o| o.text().trim().to_string()).filter(|b| !b.is_empty());
+            let head = git(ctx.worktree, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()).ok().map(|o| o.text().trim().to_string());
             let now = crate::claims::now();
             let rec = OpRecord {
                 version: 1,
@@ -370,7 +370,7 @@ pub(super) fn run_step(ctx: &RmCtx, rec: &mut OpRecord) -> Result<Step> {
                 }
                 // A resumed removal never trusts an earlier step as permission to delete (review #2):
                 // the checkout, the live guards and the ignored data are all checked again.
-                let now_branch = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_QUICK).ok().map(|o| o.text().trim().to_string()).filter(|b| !b.is_empty());
+                let now_branch = git(wt, &["symbolic-ref", "--short", "-q", "HEAD"], crate::settings::git_quick_timeout()).ok().map(|o| o.text().trim().to_string()).filter(|b| !b.is_empty());
                 if rec.branch.is_some() && now_branch != rec.branch {
                     bail!("{} is on {:?} but the removal was planned for {:?}; refusing to delete a different checkout", wt.display(), now_branch, rec.branch);
                 }
@@ -412,7 +412,7 @@ pub(super) fn run_step(ctx: &RmCtx, rec: &mut OpRecord) -> Result<Step> {
                         args.push("--force");
                     }
                     args.extend(["--", &wt_s]);
-                    git(ctx.repo, &args, GIT_REMOVE).map_err(|e| match &e {
+                    git(ctx.repo, &args, crate::settings::remove_timeout()).map_err(|e| match &e {
                         ExecError::Unknown(_) => anyhow!("git worktree remove finished with an unknown result ({e}); the record is kept, retry to continue"),
                         ExecError::Failed { stderr, .. } if stderr.contains("locked") => anyhow!("git worktree remove refused: the worktree is locked ({}). Run `git worktree unlock {}` if the lock is stale, then retry", stderr.trim(), wt.display()),
                         ExecError::Failed { stderr, .. } if stderr.contains("submodule") => anyhow!("git worktree remove refused: it contains submodules ({}). Deinitialise them (`git submodule deinit --all`) after saving any local commits, then retry", stderr.trim()),
@@ -420,7 +420,7 @@ pub(super) fn run_step(ctx: &RmCtx, rec: &mut OpRecord) -> Result<Step> {
                     })?;
                 }
             }
-            git(ctx.repo, &["worktree", "prune"], GIT_QUICK).map_err(|e| anyhow!("git worktree prune: {e}"))?;
+            git(ctx.repo, &["worktree", "prune"], crate::settings::git_quick_timeout()).map_err(|e| anyhow!("git worktree prune: {e}"))?;
             // Never drop state while git still lists the checkout, at its old place or in the trash.
             if is_registered(ctx.repo, &rec.worktree)? || rec.trashed.as_deref().is_some_and(|t| is_registered(ctx.repo, t).unwrap_or(true)) {
                 bail!("git still lists {} after `git worktree prune`; the record is kept, retry to continue", rec.worktree.display());
@@ -450,7 +450,7 @@ pub(super) fn submodule_reasons(wt: &Path) -> Vec<Reason> {
     if !wt.join(".gitmodules").exists() {
         return vec![];
     }
-    match git(wt, &["submodule", "status"], GIT_QUICK) {
+    match git(wt, &["submodule", "status"], crate::settings::git_quick_timeout()) {
         Ok(o) => {
             let live = o.text().lines().filter(|l| !l.trim().is_empty() && !l.starts_with('-')).count();
             if live == 0 {
@@ -467,7 +467,7 @@ pub(super) fn submodule_reasons(wt: &Path) -> Vec<Reason> {
 /// (tracked edits and untracked files; ignored files are archived instead).
 pub(super) fn backup_dirty(ctx: &RmCtx, rec: &mut OpRecord) -> Result<()> {
     let wt = ctx.worktree;
-    let dirty = git(wt, &["status", "--porcelain", "--untracked-files=all"], GIT_SLOW).map_err(|e| anyhow!("could not read the worktree status before a forced removal: {e}"))?;
+    let dirty = git(wt, &["status", "--porcelain", "--untracked-files=all"], crate::settings::git_timeout()).map_err(|e| anyhow!("could not read the worktree status before a forced removal: {e}"))?;
     if dirty.stdout.is_empty() {
         return Ok(());
     }
@@ -481,7 +481,7 @@ pub(super) fn backup_dirty(ctx: &RmCtx, rec: &mut OpRecord) -> Result<()> {
     let with_idx = |args: &[&str]| -> std::result::Result<Out, ExecError> {
         let mut c = git_cmd(wt, args);
         c.env("GIT_INDEX_FILE", &idx).env("GIT_AUTHOR_NAME", "setu").env("GIT_AUTHOR_EMAIL", "setu@localhost").env("GIT_COMMITTER_NAME", "setu").env("GIT_COMMITTER_EMAIL", "setu@localhost");
-        exec(c, GIT_SLOW)
+        exec(c, crate::settings::git_timeout())
     };
     let res = (|| -> Result<String> {
         with_idx(&["read-tree", "HEAD"]).map_err(|e| anyhow!("backup: {e}"))?;

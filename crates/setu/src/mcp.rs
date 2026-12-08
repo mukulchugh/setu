@@ -11,7 +11,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const LATEST_PROTOCOL: &str = "2025-06-18";
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_LOG_LINES: u64 = 500;
 
 pub async fn run() -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -137,7 +136,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "run": run.clone(),
                 "proc": { "type": "string", "description": "Process name, e.g. web. Omit for all." },
-                "lines": { "type": "integer", "minimum": 1, "maximum": MAX_LOG_LINES, "default": 100, "description": "How many trailing lines (max 500)." }
+                "lines": { "type": "integer", "minimum": 1, "default": 100, "description": "How many trailing lines (capped by Setu's log line limit, 500 by default)." }
             }),
             &["run"],
         ),
@@ -282,7 +281,7 @@ async fn call_tool(name: &str, args: &Value, client: Option<&str>) -> Result<Val
         "worktree_removal_candidates" => daemon(json!({ "cmd": "autoremove.candidates" }), client, false).await,
         "worktree_removal_plan" => daemon(json!({ "cmd": "autoremove.plan" }), client, false).await,
         "run_logs" => {
-            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100).clamp(1, MAX_LOG_LINES);
+            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100).max(1);
             let mut req = json!({ "cmd": "logs", "run": need(args, "run")?, "lines": lines });
             if let Some(p) = str_arg(args, "proc") {
                 req["proc"] = json!(p);

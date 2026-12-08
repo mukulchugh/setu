@@ -1781,7 +1781,7 @@ async fn only_the_user_applies_a_plan_and_only_the_current_fresh_one() {
     assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());
     assert!(format!("{:#}", f.d.autoremove_apply("a1b2c3").await.unwrap_err()).contains("no plan to apply"));
     // A plan older than a day is refused and dropped.
-    let old = autoremove::Plan { id: "0ld000".into(), created: now - autoremove::PLAN_KEEP_SECS - 60, entries: vec![] };
+    let old = autoremove::Plan { id: "0ld000".into(), created: now - crate::settings::removal_plan_keep_secs() - 60, entries: vec![] };
     autoremove::save_plan(&f.d.db, Some(&old)).unwrap();
     assert!(format!("{:#}", f.d.autoremove_apply("0ld000").await.unwrap_err()).contains("older than a day"));
     assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());

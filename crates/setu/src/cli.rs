@@ -1089,6 +1089,7 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
             proxy_binding,
             proxy_port,
             setu_app: std::env::var_os("HOME").and_then(|h| crate::app::doctor_status(crate::app::find_bundled().as_deref(), std::path::Path::new(&h), &crate::app::is_running)),
+            settings_problems: crate::settings::current().problems.clone(),
         },
         &sys,
     ))

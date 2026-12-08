@@ -121,7 +121,7 @@ pub fn sweep_trash(repo: &Path) -> usize {
     let next = std::sync::Mutex::new(queue.into_iter());
     let done = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..TRASH_DELETERS {
+        for _ in 0..crate::settings::trash_deleters() {
             s.spawn(|| {
                 crate::prio::chore_thread();
                 loop {
@@ -137,11 +137,8 @@ pub fn sweep_trash(repo: &Path) -> usize {
     done.into_inner()
 }
 
-/// How many trash trees one sweep deletes at the same time.
-pub(super) const TRASH_DELETERS: usize = 4;
-
 /// Ask the single background sweeper to empty a project's trash. One sweeper for the whole
-/// process, so sweeps never overlap; each deletes up to `TRASH_DELETERS` trees at once.
+/// process, so sweeps never overlap; each deletes up to `settings::trash_deleters` trees at once.
 /// If the sweeper thread cannot be started, the trash stays put and the next request tries again.
 pub fn request_sweep(repo: &Path) {
     use std::sync::{mpsc, Mutex};
@@ -204,14 +201,14 @@ pub fn resolve_base(repo: &Path, cfg: &WorktreeCfg, from: Option<&str>) -> Resul
     if verify("refs/remotes/origin/staging")? {
         return Ok("origin/staging".into());
     }
-    let default = match git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], GIT_QUICK) {
+    let default = match git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], crate::settings::git_quick_timeout()) {
         Ok(o) => Some(o.text().trim().to_string()),
         Err(ExecError::Failed { .. }) => None,
         Err(e) => bail!("git symbolic-ref: {e}"),
     };
     let candidates: Vec<String> = default
         .into_iter()
-        .chain(git(repo, &["symbolic-ref", "--short", "HEAD"], GIT_QUICK).ok().map(|o| format!("origin/{}", o.text().trim())))
+        .chain(git(repo, &["symbolic-ref", "--short", "HEAD"], crate::settings::git_quick_timeout()).ok().map(|o| format!("origin/{}", o.text().trim())))
         .chain(["origin/main".to_string(), "origin/master".to_string()])
         .collect();
     for c in candidates {

@@ -414,12 +414,42 @@ Memory figures are physical footprint, the number Activity Monitor shows, not RS
 
 ## Global config
 
-`~/.config/setu/config.toml`. Every key is optional:
+Setu.app > Settings (⌘,) edits every key below, with its default and allowed range. They live in `~/.config/setu/config.toml`, which you can also edit by hand. Every key is optional. Changes apply within seconds without a restart (timers at their next check), except the two ports and `installs_at_once`; the app offers to restart Setu for those (dev servers keep running). A value out of range falls back to its default on its own, and `setu doctor` names it. Agents (MCP) can read these settings but not change them. Saving from the app does not keep comments in the file.
 
 ```toml
 proxy_port = 80            # unset: try 80, fall back to 7777
 dns_port = 15353           # Setu's built-in DNS for custom domains
 stop_runs_on_exit = false  # true: a daemon exit stops Setu-started runs
+
+[update]
+auto = true                # once per `every`, `brew update` + `brew upgrade setu` (Homebrew installs only)
+every = "24h"
+
+[runs]
+start_timeout = "5m"       # a server must open its port within this
+stop_grace = "5s"          # then it is killed
+server_wait = "60s"        # a request to a starting run waits this long
+check_every = "10s"        # crash and idle checks, log rotation
+installs_at_once = 2       # dependency installs at the same time
+log_max = "20MiB"          # rotate a run's log past this
+log_lines_max = 500        # most lines one logs request returns
+
+[worktrees]
+min_free = "2GiB"          # refuse `setu new` below this free space (a project's [worktree] min_free wins)
+archive_max = "4GiB"       # `setu rm` refuses to archive more ignored files than this
+setup_step_timeout = "30m"
+git_quick_timeout = "30s"  # short git queries
+git_timeout = "2m"         # status, fetch, worktree add
+remove_timeout = "15m"     # git worktree remove
+archive_timeout = "10m"    # writing or restoring an archive
+trash_deleters = 4         # removed worktrees deleted at once
+
+[cleanup]
+disk_every = "1h"          # automatic disk clean
+auto_remove_every = "1h"   # automatic removal check
+archive_keep = "30d"       # archives of removed worktrees
+store_min_age = "7d"       # package store versions newer than this are kept
+removal_plan_keep = "1d"   # a reviewed removal plan stays valid this long
 
 [auto_remove]
 enabled = false
@@ -428,14 +458,14 @@ idle_after = "14d"         # an unmerged one this long
 grace = "24h"              # candidates are shown this long before removal
 daily_cap = 5
 
+[claims]
+ttl = "2h"                 # an agent's claim lapses without renewal
+ttl_without_pid = "15m"    # a claim with no process to watch
+
 [heavy]
 slots = 2                  # heavy jobs that may run at once (`setu heavy`)
 min_free_percent = 30      # a second job waits for normal pressure and this much memory free
 wait_max = "1h"            # then gives up
-
-[update]
-auto = true                # once per `every`, `brew update` + `brew upgrade setu` (Homebrew installs only)
-every = "24h"
 ```
 
 ## Moving from the old Setu
