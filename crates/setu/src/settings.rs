@@ -87,6 +87,7 @@ pub static SPECS: &[Spec] = &[
     spec("stop_runs_on_exit", "General", "Stop runs when Setu quits", "Off: dev servers keep running through an upgrade or restart, and the next Setu adopts them.", Bool, "false", 0, 0),
     spec("update.auto", "General", "Update automatically", "Upgrade a Homebrew-installed Setu by itself.", Bool, "true", 0, 0),
     spec("update.every", "General", "Check for updates every", "How often to run brew upgrade.", Dur, "24h", M, 30 * D),
+    spec("update.restart_app", "General", "Restart the app to update", "When an update is ready and no Setu window is open, Setu.app restarts itself into it. Off: it waits for you to choose Restart to Update.", Bool, "true", 0, 0),
     // Runs
     spec("runs.start_timeout", "Runs", "Start timeout", "How long a run's server may take to open its port before the start counts as failed.", Dur, "5m", 10 * S, H),
     spec("runs.stop_grace", "Runs", "Stop grace", "How long a stopping server gets to exit before it is killed.", Dur, "5s", S, 2 * M),
@@ -344,6 +345,9 @@ pub fn git_own_maintenance() -> bool {
 }
 pub fn git_maintenance_every() -> Duration {
     Duration::from_secs(current().num("git.maintenance_every").max(60))
+}
+pub fn update_restart_app() -> bool {
+    current().num("update.restart_app") != 0
 }
 pub fn git_contain_herds() -> bool {
     current().num("git.contain_herds") != 0

@@ -41,7 +41,7 @@ brew install mukulchugh/tap/setu && setu
 
 The first `setu` sets everything up without asking: it captures your shell PATH, starts the Setu service at login, installs Setu.app into `~/Applications`, and runs `setu doctor`, then prints what to do next. The only step that can need `sudo` is writing `/etc/resolver/<domain>` for a custom domain; in a terminal you get one normal password prompt, and without a terminal Setu skips it and prints the exact command.
 
-**Upgrades are automatic.** Once a day a Homebrew-installed Setu runs `brew update` and `brew upgrade setu` itself (turn it off with `[update] auto = false`). After any upgrade, by Setu or by hand, the service notices its binary changed and restarts itself within a minute (running dev servers keep running), and Setu.app updates itself the next time it isn't open. Setu never opens or quits the app.
+**Upgrades are automatic.** Once a day a Homebrew-installed Setu runs `brew update` and `brew upgrade setu` itself (turn it off with `[update] auto = false`). After any upgrade, by Setu or by hand, the service notices its binary changed and restarts itself within a minute (running dev servers keep running), and Setu.app offers **Restart to Update** in its menu. With no Setu window open it restarts into the new version by itself (turn that off with `[update] restart_app = false`), and a closed app is updated before its next launch. **Check for Updates** in the app's menu runs the upgrade now.
 
 You can also run the steps yourself: `setu setup` shows its plan and asks first (`--dry-run` only shows it, `--yes` skips the question, `--undo` reverses it; the app is left in place, `setu app uninstall` removes it). Any command that needs the service, like `setu ls`, sets Setu up the first time or restarts the service if it is down. `setu doctor`, `setu mcp` and `setu migrate` never install anything: an AI agent that finds Setu not running is told to ask you to run `setu` once.
 
@@ -343,7 +343,7 @@ A menu bar app for macOS 26 with four sections:
 - **Disk:** see and free space.
 - **Config:** setup and doctor.
 
-It's a thin client of the background service and uses the installed `setu`. `setu app` installs or updates it, `setu app path` compares the bundled and installed versions, and `setu app uninstall` removes it. `setu app` never opens or quits the app.
+It's a thin client of the background service and uses the installed `setu`. `setu app` installs or updates it, `setu app path` compares the bundled and installed versions, and `setu app uninstall` removes it. `setu app` refuses to replace a running app; the app restarts itself into an update when you choose Restart to Update.
 
 ## AI agents (MCP)
 

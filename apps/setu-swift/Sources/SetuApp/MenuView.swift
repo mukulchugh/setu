@@ -35,6 +35,7 @@ struct MenuView: View {
                 }
             }
             .frame(height: 6 * 40)
+            if let v = store.updateReady { updateBar(v) }
             footer
         }
         .frame(width: 340)
@@ -83,6 +84,26 @@ struct MenuView: View {
         .onTapGesture(count: 2) { openURL(r.url) }
     }
 
+    /// A newer Setu.app is waiting: restart into it.
+    private func updateBar(_ version: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: store.updateFailure == nil ? "arrow.down.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(store.updateFailure == nil ? Brand.iris : .orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Setu \(version) is ready").font(.system(size: 12, weight: .semibold))
+                if let why = store.updateFailure {
+                    Text(why).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+            Spacer(minLength: 4)
+            Button("Restart to Update") { Task { await store.restartToUpdate() } }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
     private var footer: some View {
         GlassEffectContainer {
             HStack(spacing: 8) {
@@ -97,6 +118,8 @@ struct MenuView: View {
                 Menu {
                     Button("Config", systemImage: "checklist") { store.pane = .setup; showWindow() }
                     Button("Settings…", systemImage: "gearshape") { NSApp.activate(); openSettings() }
+                    Button(store.checkingForUpdates ? "Checking for Updates…" : "Check for Updates", systemImage: "arrow.triangle.2.circlepath") { Task { await store.checkForUpdates() } }
+                        .disabled(!store.daemonUp || store.checkingForUpdates)
                     Divider()
                     Button("Quit", systemImage: "power") { NSApplication.shared.terminate(nil) }
                 } label: { Image(systemName: "ellipsis") }

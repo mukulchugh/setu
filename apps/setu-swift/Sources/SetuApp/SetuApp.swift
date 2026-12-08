@@ -91,6 +91,13 @@ struct SetuApp: App {
         }
         .defaultLaunchBehavior(.suppressed)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await store.checkForUpdates() } }
+                    .disabled(!store.daemonUp || store.checkingForUpdates)
+                if let v = store.updateReady {
+                    Button("Restart to Update to \(v)") { Task { await store.restartToUpdate() } }
+                }
+            }
             CommandMenu("View") {
                 ForEach(Array(Pane.allCases.enumerated()), id: \.element) { i, p in
                     Button(p.title) { store.pane = p }

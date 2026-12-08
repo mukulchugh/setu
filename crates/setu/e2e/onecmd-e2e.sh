@@ -182,7 +182,7 @@ wait_for 15 grep -q "update pending" "$SB/daemon.log" || { cat "$SB/daemon.log";
 sleep 3
 [ "$(app_version)" = 0.1.0 ] || fail "the running app must not be replaced"
 DOC=$("$BIN" doctor 2>&1 || true)
-grep -q "Setu.app .*update pending: quit Setu to finish" <<<"$DOC" || { echo "$DOC"; fail "doctor should show the pending update"; }
+grep -q "Setu.app .*update pending: choose Restart to Update" <<<"$DOC" || { echo "$DOC"; fail "doctor should show the pending update"; }
 kill "$APP"; wait "$APP" 2>/dev/null || true
 wait_for 20 app_is 0.2.0 || { cat "$SB/daemon.log"; fail "the update should finish once the app has quit"; }
 grep -q "updated ~/Applications/Setu.app to 0.2.0" "$SB/daemon.log" || fail "one log line when it finishes"
