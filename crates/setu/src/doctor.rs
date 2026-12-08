@@ -33,7 +33,17 @@ pub struct DoctorInputs {
     /// Settings in config.toml that fell back to their default (`settings::Resolved::problems`).
     pub settings_problems: Vec<crate::settings::Problem>,
     /// Managed repos where git's automatic maintenance is still on: each fetch can start one.
-    pub git_auto_maintenance: Vec<std::path::PathBuf>,
+    pub git_auto_maintenance: Vec<AutoMaintenance>,
+}
+
+/// A managed repo where fetches can still start git's automatic maintenance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoMaintenance {
+    pub repo: std::path::PathBuf,
+    /// The repo's own config sets `maintenance.auto` (to something other than false), so Setu
+    /// leaves it. False: the key is unset there and Setu has not taken the repo over yet (the
+    /// daemon does that when it starts and on each maintenance pass).
+    pub set_by_repo: bool,
 }
 
 const BUILTINS: &[&str] = &[
@@ -95,9 +105,26 @@ pub fn run(inp: DoctorInputs, sys: &dyn Sys) -> Vec<Check> {
     out.push(if inp.git_auto_maintenance.is_empty() {
         ok("git maintenance", "every managed repo is maintained once, by Setu, not on every fetch")
     } else {
-        let list: Vec<String> = inp.git_auto_maintenance.iter().map(|p| p.display().to_string()).collect();
+        let list: Vec<String> = inp.git_auto_maintenance.iter().map(|a| a.repo.display().to_string()).collect();
         let fix = if crate::settings::git_own_maintenance() {
-            format!("these repos turn it on themselves, so Setu leaves them; to hand them over: git -C {} config maintenance.auto false", list[0])
+            let (set, pending): (Vec<&AutoMaintenance>, Vec<&AutoMaintenance>) = inp.git_auto_maintenance.iter().partition(|a| a.set_by_repo);
+            let mut fixes = Vec::new();
+            if !pending.is_empty() {
+                let names: Vec<String> = pending.iter().map(|a| a.repo.display().to_string()).collect();
+                fixes.push(format!(
+                    "{}: not taken over yet; the daemon does it when it starts and on each maintenance pass, or now with `setu maintain` (which also repacks each repo)",
+                    names.join(", ")
+                ));
+            }
+            if !set.is_empty() {
+                let names: Vec<String> = set.iter().map(|a| a.repo.display().to_string()).collect();
+                fixes.push(format!(
+                    "{}: these repos set it themselves, so Setu leaves them; to hand one over: git -C {} config maintenance.auto false",
+                    names.join(", "),
+                    names[0]
+                ));
+            }
+            fixes.join("; ")
         } else {
             "turn on \"Run git maintenance for managed repos\" in Setu.app > Settings > Worktrees".to_string()
         };
@@ -295,11 +322,40 @@ mod tests {
         let cs = run(inputs(None, vec![]), &FakeSys { resolving: vec![] });
         assert!(find(&cs, "git maintenance").ok);
         let mut i = inputs(None, vec![]);
-        i.git_auto_maintenance = vec!["/w/app.git".into()];
+        i.git_auto_maintenance = vec![AutoMaintenance { repo: "/w/app.git".into(), set_by_repo: true }];
         let cs = run(i, &FakeSys { resolving: vec![] });
         let c = find(&cs, "git maintenance");
         assert!(!c.ok && c.detail.contains("/w/app.git"), "{c:?}");
-        assert!(c.fix.as_deref().is_some_and(|f| f.contains("maintenance.auto false")), "{c:?}");
+        let fix = c.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("set it themselves") && fix.contains("git -C /w/app.git config maintenance.auto false"), "{c:?}");
+    }
+
+    /// Right after the daemon starts, a repo with the key unset has not been taken over yet.
+    /// Doctor must not claim the repo turned it on.
+    #[test]
+    fn repos_not_yet_taken_over_are_not_blamed() {
+        let mut i = inputs(None, vec![]);
+        i.git_auto_maintenance = vec![AutoMaintenance { repo: "/w/new.git".into(), set_by_repo: false }];
+        let cs = run(i, &FakeSys { resolving: vec![] });
+        let c = find(&cs, "git maintenance");
+        let fix = c.fix.as_deref().unwrap_or_default();
+        assert!(!c.ok && c.detail.contains("/w/new.git"), "{c:?}");
+        assert!(!fix.contains("themselves") && fix.contains("not taken over") && fix.contains("setu maintain"), "{c:?}");
+    }
+
+    #[test]
+    fn mixed_repos_get_both_fixes() {
+        let mut i = inputs(None, vec![]);
+        i.git_auto_maintenance = vec![
+            AutoMaintenance { repo: "/w/new.git".into(), set_by_repo: false },
+            AutoMaintenance { repo: "/w/app.git".into(), set_by_repo: true },
+        ];
+        let cs = run(i, &FakeSys { resolving: vec![] });
+        let c = find(&cs, "git maintenance");
+        let fix = c.fix.as_deref().unwrap_or_default();
+        assert!(c.detail.contains("/w/new.git") && c.detail.contains("/w/app.git"), "{c:?}");
+        assert!(fix.contains("/w/new.git: not taken over") && fix.contains("git -C /w/app.git config maintenance.auto false"), "{c:?}");
+        assert!(!fix.contains("git -C /w/new.git"), "{c:?}");
     }
 
     fn find<'a>(cs: &'a [Check], needle: &str) -> &'a Check {

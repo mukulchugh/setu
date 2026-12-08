@@ -107,7 +107,7 @@ pub fn repo_resolver(repos: &[PathBuf], worktrees: &[(PathBuf, PathBuf)]) -> imp
     let managed: Vec<PathBuf> = repos.to_vec();
     move |dir: &Path| {
         dir.ancestors().find_map(|a| index.get(a).cloned()).or_else(|| {
-            let common = dir.ancestors().find_map(|a| common_dir_of_worktree(a))?;
+            let common = dir.ancestors().find_map(common_dir_of_worktree)?;
             managed.iter().find(|r| **r == common).cloned()
         })
     }
