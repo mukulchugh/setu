@@ -32,6 +32,8 @@ pub struct DoctorInputs {
     pub setu_app: Option<(String, String)>,
     /// Settings in config.toml that fell back to their default (`settings::Resolved::problems`).
     pub settings_problems: Vec<crate::settings::Problem>,
+    /// Managed repos where git's automatic maintenance is still on: each fetch can start one.
+    pub git_auto_maintenance: Vec<std::path::PathBuf>,
 }
 
 const BUILTINS: &[&str] = &[
@@ -88,6 +90,18 @@ pub fn run(inp: DoctorInputs, sys: &dyn Sys) -> Vec<Check> {
     } else {
         let list: Vec<String> = inp.settings_problems.iter().map(|p| format!("{}: {}", p.key, p.why)).collect();
         bad("settings", list.join("; "), format!("fix them in Setu.app > Settings, or in {}", crate::globalcfg::config_path().display()))
+    });
+
+    out.push(if inp.git_auto_maintenance.is_empty() {
+        ok("git maintenance", "every managed repo is maintained once, by Setu, not on every fetch")
+    } else {
+        let list: Vec<String> = inp.git_auto_maintenance.iter().map(|p| p.display().to_string()).collect();
+        let fix = if crate::settings::git_own_maintenance() {
+            format!("these repos turn it on themselves, so Setu leaves them; to hand them over: git -C {} config maintenance.auto false", list[0])
+        } else {
+            "turn on \"Run git maintenance for managed repos\" in Setu.app > Settings > Worktrees".to_string()
+        };
+        bad("git maintenance", format!("automatic maintenance is on in {}: parallel fetches can start many repacks at once", list.join(", ")), fix)
     });
 
     let captured = match (&inp.gcfg.path, inp.gcfg.path_captured_at) {
@@ -272,7 +286,20 @@ mod tests {
             proxy_port: 7777,
             setu_app: None,
             settings_problems: vec![],
+            git_auto_maintenance: vec![],
         }
+    }
+
+    #[test]
+    fn names_repos_where_fetches_still_start_maintenance() {
+        let cs = run(inputs(None, vec![]), &FakeSys { resolving: vec![] });
+        assert!(find(&cs, "git maintenance").ok);
+        let mut i = inputs(None, vec![]);
+        i.git_auto_maintenance = vec!["/w/app.git".into()];
+        let cs = run(i, &FakeSys { resolving: vec![] });
+        let c = find(&cs, "git maintenance");
+        assert!(!c.ok && c.detail.contains("/w/app.git"), "{c:?}");
+        assert!(c.fix.as_deref().is_some_and(|f| f.contains("maintenance.auto false")), "{c:?}");
     }
 
     fn find<'a>(cs: &'a [Check], needle: &str) -> &'a Check {

@@ -381,6 +381,18 @@ Slots are locked files: the kernel releases a slot when its job exits or is kill
 
 Memory figures are physical footprint, the number Activity Monitor shows, not RSS. Each process counts once: in the agent session that started it, else in the git checkout it works in, else in its app.
 
+### Git maintenance
+
+Every `git fetch` can start git's automatic maintenance in the background, and git does not stop a second one while the first runs. With many agents fetching one repo, dozens of repacks then rewrite the same pack files at once, which can push a Mac to a load in the hundreds. Setu owns maintenance for the repos it manages instead:
+
+- In each managed repo where they are unset, it sets `maintenance.auto=false` and `gc.auto=0` in the repo's own config, so fetches start nothing. A value you set yourself is left alone, and `setu doctor` names the repo. Turning off `[git] own_maintenance` unsets the keys Setu set, as long as they still hold Setu's values.
+- Every `[git] maintenance_every` (default 1 hour) it runs `git maintenance run --auto` on each such repo, one repo at a time, at background priority. A pass waits while memory pressure is up or heavy jobs run, but never more than a day.
+- If several automatic maintenance runs still work on one managed repo (a repo set back by hand, a tool that passes its own config), it keeps the oldest and stops the rest, each with its repack children. A manual `git gc` or `git repack`, and repos Setu does not manage, are never touched. Each stop is in `setu history --kind worktree` as `git-herd-stopped`.
+
+```bash
+setu maintain    # run the maintenance pass on every managed repo now
+```
+
 ### Usage per worktree
 
 The daemon keeps a ledger of what every process you own costs, added up per worktree: CPU, memory, disk writes and energy. It reads each process every `[usage] sample_every` (default 5 s; about 10 ms of work for 600 processes) and keeps five-minute totals for `[usage] keep` (default 30 days). The current five minutes are held in memory, so a daemon restart loses at most that much.
@@ -411,6 +423,7 @@ A process belongs to the worktree its working directory is in, else to the workt
 | `setu env …` | Env layers, see [Env](#env-and-secrets) |
 | `setu disk [--worktrees] [clean [--apply]]` | Disk report and cleaning |
 | `setu mem [--all] [--json]` | Memory per agent session, git checkout and app, see [Memory](#memory) |
+| `setu maintain [--json]` | Run git maintenance on every managed repo now, see [Git maintenance](#git-maintenance) |
 | `setu top [--json]` / `setu usage [--since 24h] [--json]` | CPU, memory, disk and energy per worktree, see [Usage per worktree](#usage-per-worktree) |
 | `setu heavy -- <cmd…>` / `setu heavy [--json]` | Run a heavy job in a machine-wide slot, or show the slots in use |
 | `setu recipes [ls\|show <name>]` | Recipes |
@@ -478,6 +491,11 @@ daily_cap = 5
 [claims]
 ttl = "2h"                 # an agent's claim lapses without renewal
 ttl_without_pid = "15m"    # a claim with no process to watch
+
+[git]
+own_maintenance = true     # turn off git's per-fetch maintenance in managed repos and run it once per repo
+maintenance_every = "1h"   # how often that pass runs
+contain_herds = true       # stop duplicate automatic maintenance runs on a managed repo
 
 [usage]
 enabled = true             # the per-worktree usage ledger
