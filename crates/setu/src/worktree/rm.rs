@@ -333,6 +333,7 @@ pub(super) fn run_step(ctx: &RmCtx, rec: &mut OpRecord) -> Result<Step> {
     match rec.step {
         Step::Stop => {
             ctx.host.stop().context("stopping the run")?;
+            stop_worktree_daemons(ctx.worktree);
             Ok(Step::Guards)
         }
         Step::Guards => {
@@ -521,4 +522,57 @@ pub fn removed_list(db: &Db) -> Vec<serde_json::Value> {
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     rows.into_iter().map(|(_, v)| v).collect()
+}
+
+/// A tool daemon the worktree left behind (an Nx daemon, say): detached (its parent is launchd)
+/// and running a script from the worktree's own dependencies. Removing the worktree removes
+/// that script, so the daemon has nothing left to serve. An attached process, the project's own
+/// code, or a program merely installed there is not one: those still refuse the removal.
+pub fn is_worktree_daemon(wt: &Path, ppid: i32, args: &[String]) -> bool {
+    ppid == 1
+        && args.iter().skip(1).any(|a| {
+            let p = Path::new(a);
+            p.is_absolute() && p.starts_with(wt) && p.components().any(|c| c.as_os_str() == "node_modules")
+        })
+}
+
+/// Stop the worktree's own daemons (see `is_worktree_daemon`) before the guards look for
+/// processes: SIGTERM, then up to 3 s for them to exit. Survivors are left for the process
+/// guard to report. Returns the pids signalled.
+pub fn stop_worktree_daemons(wt: &Path) -> Vec<i32> {
+    let Ok(root) = wt.canonicalize() else { return Vec::new() };
+    let mine: Vec<i32> = procinfo::pids_with_cwd_under(&root)
+        .into_iter()
+        .filter(|p| *p > 1)
+        .filter(|p| match (procinfo::ident(*p), procinfo::args(*p)) {
+            (Some(i), Some(a)) => is_worktree_daemon(&root, i.ppid, &a),
+            _ => false,
+        })
+        .collect();
+    // A daemon's own children (its workers) go with it.
+    let mut mine: Vec<i32> = mine.iter().flat_map(|p| std::iter::once(*p).chain(procinfo::descendants(*p))).filter(|p| *p > 1).collect();
+    mine.sort_unstable();
+    mine.dedup();
+    for p in &mine {
+        // SAFETY: plain kill(2) on a pid > 1 just read from the process table.
+        unsafe { libc::kill(*p, libc::SIGTERM) };
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while mine.iter().any(|p| procinfo::alive(*p)) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !mine.is_empty() {
+        crate::db::record(crate::db::Event {
+            ts: crate::disk::now_secs(),
+            actor: Some("system".into()),
+            client: None,
+            kind: "worktree",
+            op: "stop-daemons".into(),
+            run_key: None,
+            scope: None,
+            name: None,
+            detail: serde_json::json!({ "worktree": root, "pids": mine }),
+        });
+    }
+    mine
 }

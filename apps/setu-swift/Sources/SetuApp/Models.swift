@@ -403,15 +403,38 @@ struct DiskReport: Decodable, Sendable {
 }
 
 struct CleanReport: Decodable, Sendable {
+    /// Volume free-space change, as the daemon measured it.
     var freedBytes: Int64
+    var removed: Int
     var failed: Int
+    /// Folders kept because a run, a claim or a process is using them, or a safety check failed.
+    var kept: Int
+    init(freedBytes: Int64, removed: Int, failed: Int, kept: Int) {
+        (self.freedBytes, self.removed, self.failed, self.kept) = (freedBytes, removed, failed, kept)
+    }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         freedBytes = c.val(.freedBytes, 0)
         let items: [CleanedItem] = c.val(.items, [])
         failed = items.filter { $0.error != nil }.count
+        removed = items.count - failed
+        let blocked: [CleanedItem] = c.val(.blocked, [])
+        kept = blocked.count
     }
-    enum CodingKeys: String, CodingKey { case freedBytes = "freed_bytes", items }
+    enum CodingKeys: String, CodingKey { case freedBytes = "freed_bytes", items, blocked }
+}
+
+/// One line for "Free Space Now".
+func purgeSummary(_ r: CleanReport) -> String {
+    if r.removed == 0, r.failed == 0 {
+        return r.kept == 0
+            ? "Nothing to free: no idle worktree has build output or caches."
+            : "Nothing freed. \(r.kept) kept because something is using them."
+    }
+    var s = "Freed \(humanBytes(UInt64(max(0, r.freedBytes)))) from \(r.removed) folder\(r.removed == 1 ? "" : "s")."
+    if r.kept > 0 { s += " \(r.kept) kept because something is using them." }
+    if r.failed > 0 { s += " \(r.failed) could not be removed." }
+    return s
 }
 
 struct CleanedItem: Decodable, Sendable {

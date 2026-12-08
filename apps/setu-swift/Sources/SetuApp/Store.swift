@@ -281,6 +281,15 @@ final class Store {
         await refreshDisk()
     }
 
+    /// "Free Space Now": build output and caches (and, if asked, dependencies) of every
+    /// worktree nothing is using, without waiting for their clean policy.
+    func freeSpaceNow(deps: Bool) async {
+        if let r: CleanReport = await work({ try await daemon.call(request("disk.clean", ["apply": true, "purge": true, "deps": deps])) }) {
+            alertMessage = purgeSummary(r)
+        }
+        await refreshDisk()
+    }
+
     func runDoctor() {
         if checking { return }
         checking = true

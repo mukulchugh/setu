@@ -28,7 +28,7 @@ setu: run every worktree's app and workers at its own local URL
                                   machine-wide slot: at most [heavy] slots at once; a second job waits
                                   for normal memory pressure. `setu heavy` alone shows the slots in use
   setu mem [--all] [--json]       memory per agent session (with what it started), worktree and app
-  setu disk clean [--apply] [--include-unmanaged]
+  setu disk clean [--apply] [--include-unmanaged] [--now [--deps]]
                                      delete regenerable items of stopped runs past policy
   setu disk prune <store> [--apply]
                                      remove a shared store's versions no worktree's lockfile uses
@@ -802,7 +802,7 @@ async fn disk(args: &[String]) -> Result<()> {
     }
     if args.first().map(String::as_str) == Some("clean") {
         let apply = flag("--apply");
-        let out = api::call(json!({ "cmd": "disk.clean", "apply": apply, "include_unmanaged": flag("--include-unmanaged") })).await?;
+        let out = api::call(json!({ "cmd": "disk.clean", "apply": apply, "include_unmanaged": flag("--include-unmanaged"), "purge": flag("--now"), "deps": flag("--deps") })).await?;
         let items = out["items"].as_array().cloned().unwrap_or_default();
         let blocked = out["blocked"].as_array().cloned().unwrap_or_default();
         for item in &blocked {

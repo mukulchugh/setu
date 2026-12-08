@@ -107,6 +107,7 @@ pub static SPECS: &[Spec] = &[
     // Cleanup
     spec("cleanup.disk_every", "Cleanup", "Clean disk every", "How often Setu cleans regenerable folders of stopped runs past their policy.", Dur, "1h", 5 * M, 7 * D),
     spec("cleanup.archive_keep", "Cleanup", "Keep archives for", "Archives of removed worktrees older than this are deleted.", Dur, "30d", D, 3650 * D),
+    spec("cleanup.archive_total_max", "Cleanup", "Archive size limit", "When archives of removed worktrees together pass this, the oldest are deleted first. 0 keeps them until they age out.", Size, "0", 0, TIB),
     spec("cleanup.store_min_age", "Cleanup", "Keep store packages for", "Package store versions newer than this are never pruned.", Dur, "7d", D, 365 * D),
     spec("cleanup.removal_plan_keep", "Cleanup", "Removal plans expire after", "How long a reviewed removal plan stays valid.", Dur, "1d", 5 * M, 30 * D),
     spec("auto_remove.enabled", "Cleanup", "Remove worktrees automatically", "Remove merged or long-idle worktrees after a grace period. Pinned and claimed ones are kept.", Bool, "false", 0, 0),
@@ -331,6 +332,10 @@ pub fn auto_remove_every() -> Duration {
 }
 pub fn archive_keep_secs() -> u64 {
     current().num("cleanup.archive_keep")
+}
+/// 0 means no limit.
+pub fn archive_total_max() -> u64 {
+    current().num("cleanup.archive_total_max")
 }
 pub fn store_min_age_secs() -> u64 {
     current().num("cleanup.store_min_age")

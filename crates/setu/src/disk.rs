@@ -50,6 +50,12 @@ pub struct Policy {
     /// Measure items (slow for large trees). Deps are measured only if `measure_deps`.
     pub measure: bool,
     pub measure_deps: bool,
+    /// "Free space now": ignore each item's wait and an unknown stop time, and include output
+    /// and caches with no clean policy. Claims, running apps, processes in the worktree, git
+    /// and symlink checks still apply.
+    pub purge: bool,
+    /// With `purge`, include dependencies too (they cost a reinstall).
+    pub deps: bool,
 }
 
 /// All existing paths of every declared item in one worktree, with eligibility.
@@ -137,6 +143,12 @@ fn judge(item: &DiskItem, wt: &WorktreeInfo, path: &Path, policy: Policy, now: u
 
 /// `judge` without the path checks: the item's clean policy against the run's stop time.
 fn judge_policy(item: &DiskItem, wt: &WorktreeInfo, policy: Policy, now: u64) -> std::result::Result<String, String> {
+    if policy.purge {
+        if item.kind == DiskKind::Deps && !policy.deps {
+            return Err("dependencies are kept unless included".into());
+        }
+        return Ok("freeing space now".into());
+    }
     let Some(after) = item.clean_after else {
         return Err(match item.kind {
             DiskKind::Deps => "dependencies are kept (no clean policy)".into(),
@@ -509,7 +521,7 @@ mod tests {
             })
             .collect();
         let now = now_secs();
-        let policy = Policy { include_unmanaged: false, measure: true, measure_deps: false };
+        let policy = Policy { measure: true, ..Default::default() };
         let old_way = |c: &ProjectConfig, wt: &WorktreeInfo| -> Vec<(PathBuf, bool, String)> {
             let live = liveness(wt);
             c.disk_items
@@ -661,6 +673,46 @@ mod tests {
         assert!(!unknown[0].eligible, "v1 D1: unknown age must never count as idle");
         let opted = candidates(&c, &wt(d.path(), None), Policy { include_unmanaged: true, ..Default::default() }, now_secs());
         assert!(opted[0].eligible, "{}", opted[0].reason);
+    }
+
+    /// "Free space now": the clean policy's wait and an unknown stop time no longer keep an item,
+    /// and an item with no policy at all is included, but every safety rule still holds.
+    #[test]
+    fn purge_ignores_policy_age_but_not_safety() {
+        let d = git_repo();
+        let purge = Policy { purge: true, ..Default::default() };
+        let waiting = cfg(&[".next/dev/cache"], Some(Duration::from_secs(7 * 86_400)));
+        let just_stopped = candidates(&waiting, &wt(d.path(), Some(now_secs() - 5)), purge, now_secs());
+        assert!(just_stopped[0].eligible, "{}", just_stopped[0].reason);
+        let never_run = candidates(&waiting, &wt(d.path(), None), purge, now_secs());
+        assert!(never_run[0].eligible, "{}", never_run[0].reason);
+        let no_policy = cfg(&[".next/dev/cache"], None);
+        assert!(candidates(&no_policy, &wt(d.path(), None), purge, now_secs())[0].eligible);
+        let mut claimed = wt(d.path(), None);
+        claimed.claimed_by = Some("agent-b".into());
+        assert!(!candidates(&waiting, &claimed, purge, now_secs())[0].eligible, "a claim still keeps files");
+        let mut up = wt(d.path(), None);
+        up.status = Some(RunStatus::Running);
+        assert!(!candidates(&waiting, &up, purge, now_secs())[0].eligible, "a running app still keeps files");
+        assert!(check_safe(d.path(), &d.path().join("src")).is_err(), "tracked files are never purged");
+        clean_one(&waiting, &wt(d.path(), Some(now_secs() - 5)), &d.path().join(".next/dev/cache"), purge).unwrap();
+        assert!(!d.path().join(".next/dev/cache").exists());
+        assert!(d.path().join("src/a.txt").exists());
+    }
+
+    /// Dependencies are purged only when asked for, since they cost a reinstall.
+    #[test]
+    fn purge_takes_dependencies_only_when_asked() {
+        let d = git_repo();
+        let mut c = cfg(&[".next/dev/cache"], None);
+        c.disk_items[0].kind = DiskKind::Deps;
+        let w = wt(d.path(), None);
+        let plain = candidates(&c, &w, Policy { purge: true, ..Default::default() }, now_secs());
+        assert!(!plain[0].eligible && plain[0].reason.contains("dependencies"), "{}", plain[0].reason);
+        let deps = candidates(&c, &w, Policy { purge: true, deps: true, ..Default::default() }, now_secs());
+        assert!(deps[0].eligible, "{}", deps[0].reason);
+        // Without purge, `deps` alone changes nothing: the automatic clean never takes them.
+        assert!(!candidates(&c, &w, Policy { deps: true, include_unmanaged: true, ..Default::default() }, now_secs())[0].eligible);
     }
 
     #[test]

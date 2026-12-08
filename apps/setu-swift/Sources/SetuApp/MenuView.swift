@@ -4,6 +4,7 @@ struct MenuView: View {
     @Environment(Store.self) private var store
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
+    @State private var purging = false
 
     private var rows: [Run] {
         store.runs.sorted { ($0.isUp ? 0 : 1, $0.run) < ($1.isUp ? 0 : 1, $1.run) }
@@ -38,6 +39,7 @@ struct MenuView: View {
         }
         .frame(width: 340)
         .background(WindowVisibility { store.setMenuVisible($0) })
+        .freeSpaceNowDialog(isPresented: $purging)
         .alert("Setu", isPresented: Binding(get: { store.alertMessage != nil }, set: { if !$0 { store.alertMessage = nil } })) {
             Button("OK") {}
         } message: {
@@ -88,6 +90,9 @@ struct MenuView: View {
                     .help("Open Setu").accessibilityLabel("Open Setu")
                 Button { Task { await store.addWorktree() } } label: { Image(systemName: "plus") }
                     .help("Add Worktree").accessibilityLabel("Add Worktree")
+                Button { purging = true } label: { Image(systemName: "bolt.horizontal.circle") }
+                    .help("Free Space Now").accessibilityLabel("Free Space Now")
+                    .disabled(!store.daemonUp)
                 Spacer()
                 Menu {
                     Button("Config", systemImage: "checklist") { store.pane = .setup; showWindow() }

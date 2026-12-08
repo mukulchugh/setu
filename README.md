@@ -108,7 +108,7 @@ repo        = "~/workspace/myapp.git"     # the bare repo; worktrees are in ~/wo
 domain      = "example.test"              # runs are <run>.example.test; main is myapp.example.test
 aliases     = ["app.example.test"]        # extra names for the main run
 recipes     = ["trigger", "inngest"]      # see Recipes
-preset      = "auto"                      # stack presets: "auto", a name, or a list
+preset      = "auto"                      # stack presets: "auto" (read from the default branch's files), a name, or a list
 idle        = "30m"                       # stop a run after this long without requests (default 30m)
 max_running = 3                           # at most this many runs of this project up at once (default 3)
 auto_install = true                       # reinstall missing dependencies on start (default true)
@@ -296,7 +296,7 @@ setu forget feat-login              # unregister only; files untouched
 ```
 
 - **`--from`:** a branch, tag or commit; Setu fetches first. A local branch name such as `main` means `origin/main` when that has everything the local branch has, because a fetch never moves the local branch. A local branch with commits of its own is used as is.
-- **What `setu rm` checks before deleting:** it refuses if the worktree has uncommitted or untracked changes, unpushed commits (unless proven merged), a live process inside it, or a writer claim. Ignored files that can't be rebuilt, such as local databases, are archived first in `~/.local/share/setu/archive/`.
+- **What `setu rm` checks before deleting:** it refuses if the worktree has uncommitted or untracked changes, unpushed commits (unless proven merged), a live process inside it, or a writer claim. Ignored files that can't be rebuilt, such as local databases, are archived first in `~/.local/share/setu/archive/`. A tool daemon the worktree left behind (a detached process running a script from the worktree's own `node_modules`, such as an Nx daemon) is stopped rather than counted as a live process.
 - **Writer claims.** `setu claim <run>` tells other agents and Setu that you're editing this worktree. While it's held, removal, restart from another actor, and disk cleaning are refused. `setu release` drops it, and a claim whose process has died is considered stale.
 - **Auto-removal** is off by default. Turn it on in the [global config](#global-config) and Setu removes worktrees that are proven merged, or that are clean, fully pushed and idle past `idle_after`. It waits out a grace period and removes at most `daily_cap` a day. Each candidate is shown in `setu ls` and the app before removal, and pinning it keeps it. Anything with local changes or unpushed work is never removed automatically.
 
@@ -315,9 +315,13 @@ setu disk                 # what each worktree really costs (APFS clones counted
 setu disk --worktrees     # also each worktree's own files, which only removing it frees (slow)
 setu disk clean           # preview what can go
 setu disk clean --apply   # delete it, and report the space actually freed
+setu disk clean --now --apply          # free space now: skip the clean_after wait
+setu disk clean --now --deps --apply   # ...and dependencies too (reinstalled on the next start)
 ```
 
-Only declared, rebuildable items are ever deleted: build output and caches from the stack presets or your `[[disk.item]]`, in stopped worktrees past their `clean_after`. Tracked files, dependencies and anything behind a symlink are never touched. An item with `next_to` or `contains` covers only the paths whose marker is there, so a JavaScript project's `dist`, `build`, `.turbo` and `.nx` (the `js-build` preset) are cleaned only beside the `package.json` or `nx.json` that builds them, and only when git ignores them. `setu rm` uses the same rule: a path an item covers is not archived, anything else ignored is.
+**Free space now** (`--now`, and the bolt button in the app's Disk pane and the menu bar popover) drops the wait: every declared item in every worktree that isn't running, claimed or in use goes at once, including worktrees Setu never ran. Dependencies go only with `--deps` ("Also Remove Dependencies" in the app). The same safety checks apply.
+
+Only declared, rebuildable items are ever deleted: build output and caches from the stack presets or your `[[disk.item]]`, in stopped worktrees past their `clean_after`. Tracked files, dependencies and anything behind a symlink are never touched. An item with `next_to` or `contains` covers only the paths whose marker is there, so a JavaScript project's `dist`, `build`, `.turbo` and `.nx` (the `js-build` preset) are cleaned only beside the `package.json` or `nx.json` that builds them, and only when git ignores them. `setu rm` uses the same rule: a path an item covers is not archived, anything else ignored is. The `next` preset covers a production build's `.next/server`, `.next/static`, `.next/standalone` and `.next/types` where `next build` left its `BUILD_ID`.
 
 Shared stores such as Bun's install cache are watched and never cleaned automatically. `setu disk` shows each store's size and, beside it, how much of it is not shared with any worktree: what deleting it would free now.
 
@@ -448,6 +452,7 @@ trash_deleters = 4         # removed worktrees deleted at once
 disk_every = "1h"          # automatic disk clean
 auto_remove_every = "1h"   # automatic removal check
 archive_keep = "30d"       # archives of removed worktrees
+archive_total_max = "0"    # when all archives together pass this, the oldest go first (0: no limit)
 store_min_age = "7d"       # package store versions newer than this are kept
 removal_plan_keep = "1d"   # a reviewed removal plan stays valid this long
 
