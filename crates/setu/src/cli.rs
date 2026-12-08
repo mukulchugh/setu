@@ -1103,18 +1103,21 @@ async fn doctor_checks() -> Result<Vec<crate::doctor::Check>> {
     ))
 }
 
-/// Managed repos whose effective `maintenance.auto` is not false.
-fn git_auto_maintenance_repos() -> Vec<std::path::PathBuf> {
+/// Managed repos whose effective `maintenance.auto` is not false, and whether their own config
+/// sets it (Setu leaves those) or it is unset there (Setu has not taken them over yet).
+fn git_auto_maintenance_repos() -> Vec<crate::doctor::AutoMaintenance> {
     let mut repos: Vec<std::path::PathBuf> = crate::config::load_all().unwrap_or_default().into_iter().map(|c| c.repo).collect();
     repos.sort();
     repos.dedup();
+    let get = |r: &std::path::Path, scope: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git").arg("-C").arg(r).arg("config").args(scope).args(["--get", "maintenance.auto"]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
     repos
         .into_iter()
         .filter(|r| r.is_dir())
-        .filter(|r| {
-            let out = std::process::Command::new("git").arg("-C").arg(r).args(["config", "--get", "maintenance.auto"]).output();
-            !matches!(out, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "false")
-        })
+        .filter(|r| get(r, &[]).as_deref() != Some("false"))
+        .map(|r| crate::doctor::AutoMaintenance { set_by_repo: get(&r, &["--local"]).is_some(), repo: r })
         .collect()
 }
 
