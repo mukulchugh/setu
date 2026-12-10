@@ -302,6 +302,16 @@ pub(crate) async fn handle(d: &Arc<Daemon>, req: &Value) -> Result<Value> {
         "autoremove.candidates" => blocking(d, |d| d.autoremove_candidates()).await,
         "autoremove.plan" => d.autoremove_plan().await,
         "autoremove.plan.show" => blocking(d, |d| d.autoremove_plan_show()).await,
+        "autoremove.status" => {
+            let id = s(req, "id").map(str::to_string);
+            blocking(d, move |d| d.autoremove_status(id.as_deref())).await
+        }
+        "autoremove.cancel" => {
+            if actor(req) == "mcp" {
+                bail!("ask the user to cancel with `setu autoremove --cancel <id>`");
+            }
+            d.autoremove_cancel(s(req, "id").ok_or_else(|| anyhow!("autoremove.cancel needs the plan id"))?)
+        }
         "autoremove.apply" => {
             // Approval is the user's: an agent can make and show a plan, never apply one.
             if actor(req) == "mcp" {

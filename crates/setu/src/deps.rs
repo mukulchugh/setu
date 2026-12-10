@@ -23,6 +23,15 @@ fn present(p: &Path) -> bool {
 
 /// Install steps for every detected deps item whose own path is missing from `wt`.
 pub fn plan(cfg: &ProjectConfig, wt: &Path) -> Need {
+    plan_with(cfg, wt, false)
+}
+
+/// A failed install may have left a non-empty destination; retry its frozen install steps.
+pub fn retry_plan(cfg: &ProjectConfig, wt: &Path) -> Need {
+    plan_with(cfg, wt, true)
+}
+
+fn plan_with(cfg: &ProjectConfig, wt: &Path, retry: bool) -> Need {
     if !cfg.auto_install || !cfg.setup_steps.is_empty() {
         return Need::Nothing;
     }
@@ -31,7 +40,7 @@ pub fn plan(cfg: &ProjectConfig, wt: &Path) -> Need {
         let Some(install) = &item.install else { continue };
         // Wildcard patterns describe nested copies; only the literal paths say "the item is there".
         let literal: Vec<&String> = item.paths.iter().filter(|p| !p.contains('*')).collect();
-        if literal.is_empty() || literal.iter().any(|p| present(&wt.join(p))) {
+        if literal.is_empty() || (!retry && literal.iter().any(|p| present(&wt.join(p)))) {
             continue;
         }
         if !install.lockfiles.is_empty() && !install.lockfiles.iter().any(|l| wt.join(l).exists()) {

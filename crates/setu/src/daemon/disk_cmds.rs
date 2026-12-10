@@ -13,12 +13,21 @@ pub(super) struct StoreSize {
     pub(super) private: u64,
 }
 
-pub(super) fn all_worktrees(db: &Db, configs: &[ProjectConfig], runs: &BTreeMap<String, RunRecord>) -> Vec<(ProjectConfig, disk::WorktreeInfo)> {
+fn worktree_inventory(db: &Db, configs: &[ProjectConfig], runs: &BTreeMap<String, RunRecord>) -> (Vec<(ProjectConfig, disk::WorktreeInfo)>, Vec<Value>) {
     let mut out = Vec::new();
+    let mut errors = Vec::new();
     for cfg in configs {
-        for wt in naming::list_worktrees(&cfg.repo).unwrap_or_default() {
+        let worktrees = match naming::list_worktrees(&cfg.repo) {
+            Ok(paths) => paths,
+            Err(err) => {
+                errors.push(json!({ "project": cfg.project, "error": err.to_string() }));
+                continue;
+            }
+        };
+        for wt in worktrees {
             let run = naming::run_for(cfg, &wt);
-            let rec = runs.get(&format!("{}/{run}", cfg.project));
+            let key = format!("{}/{run}", cfg.project);
+            let rec = runs.get(&key).filter(|r| same_checkout(&r.spec.worktree, &wt));
             out.push((
                 cfg.clone(),
                 disk::WorktreeInfo {
@@ -27,12 +36,49 @@ pub(super) fn all_worktrees(db: &Db, configs: &[ProjectConfig], runs: &BTreeMap<
                     worktree: wt,
                     status: rec.map(|r| r.status),
                     stopped_at: rec.and_then(|r| r.stopped_at),
-                    claimed_by: claims::live_holder(db, &format!("{}/{run}", cfg.project), claims::now()),
+                    // A name collision must not hide a claim, even if this path is unmanaged.
+                    claimed_by: claims::live_holder(db, &key, claims::now()),
                 },
             ));
         }
     }
-    out
+    (out, errors)
+}
+
+fn same_checkout(a: &Path, b: &Path) -> bool {
+    a == b || match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn current_disk_config(previous: &ProjectConfig) -> Result<ProjectConfig> {
+    let named = paths::projects_dir().join(format!("{}.toml", previous.project));
+    let matches = |cfg: &ProjectConfig| cfg.project == previous.project && cfg.repo == previous.repo;
+    if named.try_exists()? {
+        let current = config::load_project(&named)?;
+        if matches(&current) {
+            return Ok(current);
+        }
+    }
+    config::load_all()?.into_iter().find(matches)
+        .ok_or_else(|| anyhow!("{} is no longer configured for {}", previous.project, previous.repo.display()))
+}
+
+fn coverage(all: &[(ProjectConfig, disk::WorktreeInfo)], runs: &BTreeMap<String, RunRecord>, errors: Vec<Value>) -> Value {
+    let unmanaged: Vec<_> = all.iter().filter(|(_, wt)| wt.status.is_none()).map(|(_, wt)| {
+        json!({ "project": wt.project, "run": wt.run, "path": wt.worktree })
+    }).collect();
+    let missing: Vec<_> = runs.iter().filter(|(_, run)| {
+        std::fs::metadata(&run.spec.worktree).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }).map(|(k, run)| json!({ "run": k, "path": run.spec.worktree })).collect();
+    let listed: BTreeSet<_> = all.iter().filter(|(_, wt)| wt.status.is_some())
+        .map(|(_, wt)| format!("{}/{}", wt.project, wt.run)).collect();
+    let unlisted: Vec<_> = runs.iter().filter(|(key, run)| {
+        !listed.contains(*key) && run.spec.worktree.is_dir()
+            && !errors.iter().any(|error| error["project"] == run.spec.id.project)
+    }).map(|(k, run)| json!({ "run": k, "path": run.spec.worktree })).collect();
+    json!({ "git_worktrees": all.len(), "registered": runs.len(), "unmanaged": unmanaged, "missing": missing, "unlisted": unlisted, "errors": errors })
 }
 
 /// `f` over `items` on up to `workers` threads, results in input order.
@@ -62,10 +108,11 @@ impl Daemon {
     /// `measure_worktrees`, also each worktree's own files outside its declared items (`rest`):
     /// the source checkout and anything undeclared, which removing the worktree frees.
     pub async fn disk_report(&self, measure_deps: bool, measure_worktrees: bool) -> Result<Value> {
-        let (configs, runs) = self.snapshot();
+        let (_, runs) = self.snapshot();
         let db = self.db.clone();
         let cache = self.store_sizes.clone();
         tokio::task::spawn_blocking(move || {
+            let configs = config::load_all()?;
             // One report at a time: each already uses about one thread per core, and the app
             // asks again on every visit to its Disk page. A second request waits for the first.
             static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -95,7 +142,8 @@ impl Daemon {
                         })
                         .collect::<Vec<_>>()
                 });
-                let all = all_worktrees(&db, &configs, &runs);
+                let (all, errors) = worktree_inventory(&db, &configs, &runs);
+                let coverage = coverage(&all, &runs, errors);
                 // Each worktree's own files: two worktrees at a time, each walked on half the
                 // measuring threads, so the report uses about one thread per core in all.
                 let rest: Vec<Option<disk_measure::Size>> = if measure_worktrees {
@@ -113,7 +161,7 @@ impl Daemon {
                 // file system. One at a time, 478 worktrees took about 90 s.
                 let workers = disk_measure::default_threads();
                 let items = par_map(&all, workers, |(cfg, wt)| disk::candidates_with(cfg, wt, policy, now, 1));
-                let free = all.last().map_or(0, |(_, wt)| disk::free_bytes(&wt.worktree));
+                let free = all.last().map_or_else(|| disk::free_bytes(&paths::state_dir()), |(_, wt)| disk::free_bytes(&wt.worktree));
                 let mut worktrees = Vec::new();
                 for (((_, wt), rest), items) in all.iter().zip(rest).zip(items) {
                     if items.is_empty() && rest.is_none() {
@@ -129,7 +177,10 @@ impl Daemon {
                     }));
                 }
                 let stores = stores.join().map_err(|_| anyhow!("measuring the shared stores panicked"))?;
-                Ok(json!({ "free_bytes": free, "worktrees": worktrees, "stores": stores }))
+                let archive = paths::archive_dir();
+                let archives = disk_measure::measure(&archive);
+                Ok(json!({ "free_bytes": free, "worktrees": worktrees, "stores": stores, "coverage": coverage,
+                    "archives": { "path": archive, "size": archives } }))
             })
         })
         .await?
@@ -191,16 +242,20 @@ impl Daemon {
 
     /// `purge` frees space now (see `disk::Policy::purge`); `deps` adds dependencies to it.
     pub async fn disk_clean(self: &Arc<Self>, apply: bool, include_unmanaged: bool, purge: bool, deps: bool) -> Result<Value> {
-        let (configs, runs) = self.snapshot();
+        let (_, runs) = self.snapshot();
         let db = self.db.clone();
         let me = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            // A project policy changed on disk must take effect even if nothing has refreshed
+            // the daemon's in-memory config since the last scheduled clean.
+            let configs = config::load_all()?;
             let policy = disk::Policy { measure: !apply, measure_deps: false, include_unmanaged: include_unmanaged || purge, purge, deps: purge && deps };
             let now = disk::now_secs();
             let mut done = Vec::new();
             let mut blocked = Vec::new();
             let mut freed_total: i64 = 0;
-            for (cfg, wt) in all_worktrees(&db, &configs, &runs) {
+            let (all, errors) = worktree_inventory(&db, &configs, &runs);
+            for (cfg, wt) in all {
                 // Deepest paths first, so a nested item (.next/dev/cache) goes before its parent (.next/dev).
                 let candidates = disk::candidates(&cfg, &wt, policy, now);
                 // Dependencies a purge was not asked to take are not "kept": they were never in scope.
@@ -219,7 +274,10 @@ impl Daemon {
                     }
                     // Status and claim are read again for every deletion: the snapshot above can be
                     // minutes old by now (review #14).
-                    match disk::clean_one(&cfg, &me.fresh_info(&db, &wt), &c.path, policy) {
+                    let result = current_disk_config(&cfg).and_then(|current| {
+                        disk::clean_one(&current, &me.fresh_info(&db, &wt), &c.path, policy)
+                    });
+                    match result {
                         Ok(freed) => {
                             freed_total += freed;
                             done.push(json!({ "run": c.run, "path": c.path, "item": c.item, "freed_bytes": freed }));
@@ -228,7 +286,7 @@ impl Daemon {
                     }
                 }
             }
-            Ok(json!({ "applied": apply, "items": done, "blocked": blocked, "freed_bytes": freed_total }))
+            Ok(json!({ "applied": apply, "items": done, "blocked": blocked, "freed_bytes": freed_total, "inventory_errors": errors }))
         })
         .await?
     }
@@ -236,10 +294,11 @@ impl Daemon {
     /// `wt` with its run status, stop time and claim re-read from live state.
     pub(super) fn fresh_info(&self, db: &Db, wt: &disk::WorktreeInfo) -> disk::WorktreeInfo {
         let k = format!("{}/{}", wt.project, wt.run);
-        let rec = self.lock().state.runs.get(&k).map(|r| (r.status, r.stopped_at));
+        let rec = self.lock().state.runs.get(&k).map(|r| (r.spec.worktree.clone(), r.status, r.stopped_at));
+        let rec = rec.filter(|(path, _, _)| same_checkout(path, &wt.worktree));
         let mut w = wt.clone();
-        w.status = rec.map(|r| r.0);
-        w.stopped_at = rec.and_then(|r| r.1);
+        w.status = rec.as_ref().map(|r| r.1);
+        w.stopped_at = rec.and_then(|r| r.2);
         w.claimed_by = claims::live_holder(db, &k, claims::now());
         w
     }

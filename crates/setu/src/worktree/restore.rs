@@ -30,9 +30,6 @@ pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) ->
         bail!("the removal of {key} is not finished (at step {:?}); retry `setu rm {key}` first", rec.step);
     }
     let path = rec.worktree.clone();
-    if std::fs::symlink_metadata(&path).is_ok() {
-        bail!("{} already exists", path.display());
-    }
     // Only the archive this removal recorded is ever restored; another removal's archive of the
     // same run name is a different checkout's data (review #17).
     let archive = rec.archive.clone().filter(|a| a.exists() && a.starts_with(archive_root));
@@ -47,25 +44,39 @@ pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) ->
         None => BTreeSet::new(),
     };
     let repo = cfg.repo.as_path();
-    let _ = git(repo, &["worktree", "prune"], crate::settings::git_quick_timeout());
     let path_s = path.to_string_lossy().into_owned();
     let mut warnings = Vec::new();
-    match (&rec.branch, &rec.head) {
-        (Some(b), _) => {
-            valid_ref_arg("branch", b)?;
-            if git_probe(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{b}")])? {
-                git(repo, &["worktree", "add", "--", &path_s, b], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
-            } else if git_probe(repo, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/origin/{b}")])? {
-                git(repo, &["worktree", "add", "--track", "-b", b, "--", &path_s, &format!("origin/{b}")], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
-            } else {
-                bail!("branch {b} no longer exists locally or on origin; nothing to restore from");
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        // A prior restore can leave the checkout in place. Only resume against the original
+        // repository's worktree and branch (or its recorded detached commit).
+        let matched = meta.is_dir() && worktree_entries(repo)?.iter().any(|(wt, branch)| {
+            canon(wt) == canon(&path) && branch == &rec.branch
+        });
+        let head_matches = rec.branch.is_some() || rec.head.as_deref().is_some_and(|want| {
+            git(&path, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout()).is_ok_and(|out| out.text().trim() == want)
+        });
+        if archive.is_none() || !matched || !head_matches {
+            bail!("{} already exists and cannot be used to resume this restore", path.display());
+        }
+    } else {
+        let _ = git(repo, &["worktree", "prune"], crate::settings::git_quick_timeout());
+        match (&rec.branch, &rec.head) {
+            (Some(b), _) => {
+                valid_ref_arg("branch", b)?;
+                if git_probe(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{b}")])? {
+                    git(repo, &["worktree", "add", "--", &path_s, b], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
+                } else if git_probe(repo, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/origin/{b}")])? {
+                    git(repo, &["worktree", "add", "--track", "-b", b, "--", &path_s, &format!("origin/{b}")], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
+                } else {
+                    bail!("branch {b} no longer exists locally or on origin; nothing to restore from");
+                }
             }
+            (None, Some(h)) => {
+                valid_ref_arg("commit", h)?;
+                git(repo, &["worktree", "add", "--detach", "--", &path_s, h], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
+            }
+            (None, None) => bail!("the removal record has neither a branch nor a commit"),
         }
-        (None, Some(h)) => {
-            valid_ref_arg("commit", h)?;
-            git(repo, &["worktree", "add", "--detach", "--", &path_s, h], crate::settings::git_timeout()).map_err(|e| anyhow!("git worktree add: {e}"))?;
-        }
-        (None, None) => bail!("the removal record has neither a branch nor a commit"),
     }
     if let (Some(want), Ok(now)) = (&rec.head, git(&path, &["rev-parse", "HEAD"], crate::settings::git_quick_timeout())) {
         if now.text().trim() != want {
@@ -88,15 +99,12 @@ pub fn restore(cfg: &ProjectConfig, run: &str, ops: &Db, archive_root: &Path) ->
                 })
             });
             if let Some(m) = through_link {
-                warnings.push(format!("the archive was not extracted: {m} would be written through a link; it is kept at {}", a.display()));
-            } else {
-                for m in &members {
-                    if std::fs::symlink_metadata(path.join(m)).is_ok_and(|md| !md.is_dir()) {
-                        warnings.push(format!("{m} already exists in the restored worktree; the archived copy was not applied"));
-                    }
-                }
-                extract_archive(a, &path)?;
+                bail!("the archive was not extracted: {m} would be written through a link; resolve the link and retry. Archive kept at {}", a.display());
             }
+            if let Some(m) = members.iter().find(|m| std::fs::symlink_metadata(path.join(m)).is_ok_and(|md| !md.is_dir())) {
+                bail!("the archive was not extracted: {m} already exists; preserve or move the existing file and retry. Archive kept at {}", a.display());
+            }
+            extract_archive(a, &path)?;
         }
         None => warnings.push("nothing was archived for this removal; only the branch was restored".into()),
     }

@@ -302,6 +302,7 @@ setu forget feat-login              # unregister only; files untouched
 
   Each hourly check or `setu autoremove` invocation walks the worktrees from where the last one stopped, for up to 30 minutes including removals. Progress is saved between calls and daemon restarts; the CLI reports how much remains in the pass. Because the walk continues where it stopped, the daily cap is shared out in turn rather than spent on the same worktrees each day. Reaching the cap stops eligibility checks until the next local day, and `setu history` records it once that day (`autoremove-capped`). Unvisited or interrupted worktrees stay in place, and every removal still re-proves the guards. A removal already underway can outlast the budget while it finishes safely; another evaluation cannot overlap it. Dry runs report a batch without advancing the saved cursor, and count their own would-removes against the cap.
 - **Approved removal** works with auto-removal on or off. `setu autoremove --plan` applies the same rules, lists every worktree that is safe to remove now with the reason, lists what it keeps and why, and saves the list under a short id. `setu autoremove --apply <id>` then removes exactly that list, within a day. Each worktree is checked again first: one used, moved to a new commit, pinned or changed since the plan is kept. Your approval stands in for the grace period and the daily cap. Over MCP an agent can make a plan but not apply one; applying is a CLI command for you. The plan also lists worktrees of the same repo that Setu does not manage (made with `git worktree add` or another tool), which Setu never removes; `setu adopt <path>` brings one under management.
+  Apply prints progress as worktrees are checked. Ctrl-C detaches the CLI, and `setu autoremove --status <id>` shows the saved decisions and observed changes to free space on Setu's state volume and to archive usage. `setu autoremove --cancel <id>` lets the current removal finish safely before stopping the batch.
 - **`setu cd`** needs a small shell function in `~/.zshrc`:
 
   ```bash
@@ -313,6 +314,7 @@ setu forget feat-login              # unregister only; files untouched
 ```bash
 setu disk                 # what each worktree really costs (APFS clones counted once)
 setu disk --worktrees     # also each worktree's own files, which only removing it frees (slow)
+setu disk --outside ~/scratch/benchmarks  # measure an explicit directory outside the worktrees
 setu disk clean           # preview what can go
 setu disk clean --apply   # delete it, and report the space actually freed
 setu disk clean --now --apply          # free space now: skip the clean_after wait
@@ -322,6 +324,8 @@ setu disk clean --now --deps --apply   # ...and dependencies too (reinstalled on
 **Free space now** (`--now`, and the bolt button in the app's Disk pane and the menu bar popover) drops the wait: every declared item in every worktree that isn't running, claimed or in use goes at once, including worktrees Setu never ran. Dependencies go only with `--deps` ("Also Remove Dependencies" in the app). The same safety checks apply.
 
 Only declared, rebuildable items are ever deleted: build output and caches from the stack presets or your `[[disk.item]]`, in stopped worktrees past their `clean_after`. Tracked files, dependencies and anything behind a symlink are never touched. An item with `next_to` or `contains` covers only the paths whose marker is there, so a JavaScript project's `dist`, `build`, `.turbo` and `.nx` (the `js-build` preset) are cleaned only beside the `package.json` or `nx.json` that builds them, and only when git ignores them. `setu rm` uses the same rule: a path an item covers is not archived, anything else ignored is. The `next` preset covers a production build's `.next/server`, `.next/static`, `.next/standalone` and `.next/types` where `next build` left its `BUILD_ID`.
+
+`setu disk` lists unregistered Git worktrees, missing registered paths, and archive usage. It reads project cleanup policy from disk on each run. Declare only output that can be reproduced. If a directory mixes a rebuildable index with historical records, leave the directory undeclared or declare only its separate rebuildable subdirectories.
 
 Shared stores such as Bun's install cache are watched and never cleaned automatically. `setu disk` shows each store's size and, beside it, how much of it is not shared with any worktree: what deleting it would free now.
 

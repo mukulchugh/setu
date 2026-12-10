@@ -183,7 +183,9 @@ echo "$OUT" | grep -q "ar/feat-merged .*removed" || fail "the planned worktree s
 ARC=$(ls -t "$SETU_HOME"/archive/ar/feat-merged/*.tar | head -1)
 tar -tf "$ARC" | grep -q '.toolcache/hook.json' || fail "the excluded cache should be archived, not lost"
 AGAIN=$("$BIN" autoremove --apply "$ID" 2>&1 || true)
-echo "$AGAIN" | grep -q "no plan to apply" || fail "a plan applies once: $AGAIN"
+echo "$AGAIN" | grep -q "already accepted" || fail "a plan applies once: $AGAIN"
+STATUS=$("$BIN" autoremove --status "$ID")
+echo "$STATUS" | grep -q 'completed' || fail "apply result was not retained: $STATUS"
 "$BIN" history --kind autoremove --limit 200 --json | grep -q '"op": "autoremove-approved-removed"' || fail "approved removal not audited"
 
 step "disk --worktrees: each worktree's own files"

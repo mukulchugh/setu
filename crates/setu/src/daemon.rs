@@ -57,6 +57,7 @@ pub struct Daemon {
     exits: ExitTx,
     /// One auto-remove evaluation at a time (hourly tick vs `setu autoremove`).
     ar_lock: Mutex<()>,
+    active_apply: Mutex<Option<autoremove_cmds::ActiveApply>>,
     /// One start or stop of a run at a time (review #7).
     life: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Dependency installs running at once, daemon-wide (a burst of on-demand starts must not fork 20 installs).
@@ -210,6 +211,7 @@ impl Daemon {
             activity: ActivityTracker::new(),
             exits,
             ar_lock: Mutex::new(()),
+            active_apply: Mutex::new(None),
             life: Mutex::new(HashMap::new()),
             install_slots: Arc::new(tokio::sync::Semaphore::new(crate::settings::installs_at_once())),
             store_sizes: Arc::default(),

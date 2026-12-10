@@ -983,6 +983,34 @@ fn removed_list_reports_finished_removals_only() {
 }
 
 #[test]
+fn restore_conflict_retains_the_archive_and_can_resume_after_the_link_is_resolved() {
+    let mut f = fx("restore-resume");
+    let o = new_wt(&f, "feat/resume");
+    fs::create_dir_all(o.path.join("scratch")).unwrap();
+    fs::write(o.path.join("scratch/records"), "historical records").unwrap();
+    let removal = do_rm(&f, "feat-resume", &o.path, false, &Host::default()).unwrap();
+    fs::create_dir_all(f.pdir.join("main/scratch")).unwrap();
+    f.cfg.worktree.link.push("scratch".into());
+    let error = restore(&f.cfg, "feat-resume", &f.ops, &f.archives).unwrap_err();
+    assert!(error.to_string().contains("would be written through a link"), "{error:#}");
+    assert!(load_op(&f.ops, "app/feat-resume").unwrap().is_some());
+    assert!(removal.archive.unwrap().is_file());
+    assert!(!f.pdir.join("main/scratch/records").exists());
+    f.cfg.worktree.link.retain(|link| link != "scratch");
+    fs::remove_file(o.path.join("scratch")).unwrap();
+    fs::create_dir_all(o.path.join("scratch")).unwrap();
+    fs::write(o.path.join("scratch/records"), "new local work").unwrap();
+    let error = restore(&f.cfg, "feat-resume", &f.ops, &f.archives).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error:#}");
+    assert_eq!(fs::read_to_string(o.path.join("scratch/records")).unwrap(), "new local work");
+    assert!(load_op(&f.ops, "app/feat-resume").unwrap().is_some());
+    fs::remove_file(o.path.join("scratch/records")).unwrap();
+    let restored = restore(&f.cfg, "feat-resume", &f.ops, &f.archives).unwrap();
+    assert_eq!(fs::read_to_string(restored.path.join("scratch/records")).unwrap(), "historical records");
+    assert!(load_op(&f.ops, "app/feat-resume").unwrap().is_none());
+}
+
+#[test]
 fn restore_needs_a_finished_removal_and_ignores_unrelated_archives() {
     // review #17: an older archive of the same run name is another checkout's data
     let f = fx("restore2");
@@ -1148,9 +1176,11 @@ fn restore_warns_when_the_branch_moved_and_refuses_unsafe_member_paths() {
     assert!(e.to_string().contains("unsafe member"), "{e:#}");
     assert!(!o.path.exists(), "refused before the worktree was created");
     // with a normal archive the move is reported
-    write_archive(&f.pdir.join("main"), &[PathBuf::from("README.md")], &evil).unwrap();
+    fs::write(f.root.join("local.db"), "restored data").unwrap();
+    write_archive(&f.root, &[PathBuf::from("local.db")], &evil).unwrap();
     let r = restore(&f.cfg, "feat-mv", &f.ops, &f.archives).unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("branch moved")), "{:?}", r.warnings);
+    assert_eq!(fs::read_to_string(r.path.join("local.db")).unwrap(), "restored data");
 }
 
 #[test]

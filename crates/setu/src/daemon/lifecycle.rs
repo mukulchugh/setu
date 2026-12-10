@@ -120,11 +120,15 @@ impl Daemon {
             let spec = build_spec_reclaiming(&inner, &cfg, &rec.spec.worktree, &rec.spec.id.run, &mut leases, &layers)?;
             inner.state.leases = leases;
             let gen = inner.gens.get(k).copied().unwrap_or(0);
+            let installing = matches!(need, deps::Need::Install(_));
+            if installing {
+                inner.installing.insert(k.to_string());
+            }
             if let Some(r) = inner.state.runs.get_mut(k) {
                 r.spec = spec.clone();
                 r.env_hash = Some(env::env_hash(&spec.env));
                 // Missing dependencies: the proxy shows the Preparing page until the install is done.
-                r.status = if matches!(need, deps::Need::Install(_)) { RunStatus::Preparing } else { RunStatus::Starting };
+                r.status = if installing { RunStatus::Preparing } else { RunStatus::Starting };
                 r.last_started_at = Some(crate::disk::now_secs());
                 r.note = None;
                 r.procs.clear();
@@ -149,11 +153,18 @@ impl Daemon {
             }
             let admitted = {
                 let mut inner = self.lock();
+                let cancelled = inner.gens.get(k).copied().unwrap_or(0) != gen;
                 let (max, others) = match inner.config(&spec.id.project) {
                     Ok(c) => (c.max_running, inner.up_count(&spec.id.project)),
                     Err(_) => (usize::MAX, 0),
                 };
                 match inner.state.runs.get_mut(k) {
+                    Some(r) if r.status == RunStatus::Preparing && cancelled => {
+                        r.status = RunStatus::Stopped;
+                        r.stopped_at = Some(crate::disk::now_secs());
+                        r.note = Some("start was cancelled during dependency installation".into());
+                        false
+                    }
                     Some(r) if r.status == RunStatus::Preparing && others < max => {
                         r.status = RunStatus::Starting;
                         r.last_started_at = Some(crate::disk::now_secs());
@@ -318,9 +329,16 @@ impl Daemon {
         {
             let mut inner = self.lock();
             let Some(r) = inner.state.runs.get(k) else { bail!("unknown run {k}") };
-            // Nothing runs while preparing or after a failed setup, and Stopped would unlock starting.
-            if matches!(r.status, RunStatus::Preparing | RunStatus::SetupFailed) {
+            if r.status == RunStatus::SetupFailed {
                 return Ok(());
+            }
+            if r.status == RunStatus::Preparing {
+                if inner.installing.contains(k) {
+                    // Let the installer finish safely, then refuse to launch the run.
+                    *inner.gens.entry(k.to_string()).or_default() += 1;
+                    return Ok(());
+                }
+                bail!("{k} is preparing and its setup cannot be stopped yet");
             }
             // Tells an in-flight start to give way, then wait for it to finish.
             *inner.gens.entry(k.to_string()).or_default() += 1;

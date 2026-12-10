@@ -551,16 +551,16 @@ pub fn evaluate(it: &Item, p: &Policy, d: &Deps) -> Verdict {
 
 // ---------------------------------------------------------------- the sweep
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub run: String,
     /// candidate-added, candidate-kept, candidate-cleared, would-remove, removed, remove-failed, skipped
-    pub action: &'static str,
+    pub action: String,
     pub reason: String,
 }
 
 fn dec(run: &str, action: &'static str, reason: impl Into<String>) -> Decision {
-    Decision { run: run.to_string(), action, reason: reason.into() }
+    Decision { run: run.to_string(), action: action.into(), reason: reason.into() }
 }
 
 /// Maximum runs visited by an automatic/manual sweep, independent of fleet size.
@@ -783,6 +783,7 @@ pub fn prune_archives_with(root: &Path, now: u64, keep_secs: u64, total_max: u64
 // ---------------------------------------------------------------- approved removal
 
 const PLAN_META_KEY: &str = "autoremove_plan";
+const LAST_APPLY_KEY: &str = "autoremove_last_apply";
 
 /// One worktree a plan proposes to remove, pinned to what was evaluated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -819,6 +820,69 @@ pub fn save_plan(db: &Db, plan: Option<&Plan>) -> Result<()> {
         if let Some(v) = value {
             tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![PLAN_META_KEY, v])?;
         }
+        Ok(())
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApplyState {
+    Running,
+    Completed,
+    Cancelled,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ApplySpace {
+    pub state_volume_free: u64,
+    pub archive_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ApplyProgress {
+    pub plan: String,
+    pub total: usize,
+    pub state: ApplyState,
+    pub decisions: Vec<Decision>,
+    pub before: ApplySpace,
+    pub after: Option<ApplySpace>,
+}
+
+fn apply_key(id: &str) -> String { format!("autoremove_apply:{id}") }
+
+pub fn load_apply(db: &Db, id: Option<&str>) -> Result<Option<ApplyProgress>> {
+    db.with(|c| {
+        let latest;
+        let id = match id {
+            Some(id) => id,
+            None => {
+                latest = c.query_opt("SELECT value FROM meta WHERE key = ?1", params![LAST_APPLY_KEY], |r| Ok(r.get::<String>(0)?))?;
+                let Some(id) = latest.as_deref() else { return Ok(None); };
+                id
+            }
+        };
+        let row = c.query_opt("SELECT value FROM meta WHERE key = ?1", params![apply_key(id)], |r| Ok(r.get::<String>(0)?))?;
+        Ok(row.as_deref().map(serde_json::from_str).transpose()?)
+    })
+}
+
+/// Consuming the approval and creating its progress record are one transaction.
+pub fn begin_apply(db: &Db, progress: &ApplyProgress) -> Result<()> {
+    let value = serde_json::to_string(progress)?;
+    db.tx(|tx| {
+        tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![apply_key(&progress.plan), value])?;
+        tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![LAST_APPLY_KEY, progress.plan.as_str()])?;
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![PLAN_META_KEY])?;
+        Ok(())
+    })
+}
+
+pub fn save_apply(db: &Db, progress: &ApplyProgress) -> Result<()> {
+    let value = serde_json::to_string(progress)?;
+    db.with(|c| {
+        c.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![apply_key(&progress.plan), value])?;
         Ok(())
     })
 }
@@ -867,40 +931,42 @@ pub fn make_plan(items: &[Item], p: &Policy, d: &Deps) -> (Plan, Vec<Decision>) 
 /// Remove exactly the plan's entries that are still eligible, unused since the plan and at the
 /// planned HEAD. Everything else is kept and reported. Each removal goes through `d.remove`
 /// (`worktree::rm`, which re-proves its guards). Ignores `enabled`, the grace period and the cap.
-pub fn apply_plan(plan: &Plan, items: &[Item], p: &Policy, d: &Deps) -> Vec<Decision> {
-    let mut out = Vec::new();
+pub fn apply_plan(
+    plan: &Plan, items: &[Item], p: &Policy, d: &Deps,
+    cancelled: impl Fn() -> bool, mut progress: impl FnMut(Decision) -> Result<()>,
+) -> Result<()> {
     for e in &plan.entries {
-        if crate::evaluation::stopped() { break; }
+        if cancelled() || crate::evaluation::stopped() { break; }
         let Some(it) = items.iter().find(|i| i.key == e.run) else {
-            out.push(dec(&e.run, "kept", "no longer a registered run"));
+            progress(dec(&e.run, "kept", "no longer a registered run"))?;
             continue;
         };
         if it.events.last() != Some(e.last_event) {
-            out.push(dec(&e.run, "kept", "used since the plan was made"));
+            progress(dec(&e.run, "kept", "used since the plan was made"))?;
             continue;
         }
         match evaluate(it, p, d) {
-            Verdict::Skip { reason, .. } => out.push(dec(&e.run, "kept", reason)),
+            Verdict::Skip { reason, .. } => progress(dec(&e.run, "kept", reason))?,
             Verdict::Eligible(reason) => {
                 if head_of(&it.worktree).as_deref() != Some(e.head.as_str()) {
-                    out.push(dec(&e.run, "kept", "its HEAD moved since the plan was made"));
+                    progress(dec(&e.run, "kept", "its HEAD moved since the plan was made"))?;
                     continue;
                 }
-                if crate::evaluation::stopped() { break; }
+                if cancelled() || crate::evaluation::stopped() { break; }
                 match (d.remove)(it) {
                     Ok(()) => {
                         (d.audit)("autoremove-approved-removed", &e.run, json!({ "reason": reason, "plan": plan.id }));
-                        out.push(dec(&e.run, "removed", reason));
+                        progress(dec(&e.run, "removed", reason))?;
                     }
                     Err(err) => {
                         (d.audit)("autoremove-approved-failed", &e.run, json!({ "reason": reason, "plan": plan.id, "error": format!("{err:#}") }));
-                        out.push(dec(&e.run, "remove-failed", format!("{err:#}")));
+                        progress(dec(&e.run, "remove-failed", format!("{err:#}")))?;
                     }
                 }
             }
         }
     }
-    out
+    Ok(())
 }
 
 /// Git worktrees of a project's repo that Setu has no run for (made with raw `git worktree add` or
@@ -1528,7 +1594,7 @@ mod tests {
         run(&f, &items, &p, &mut st, T0, "2026-11-12", &no_gh, false);
         assert_eq!(st.candidates.len(), 2);
         let (d, _) = run(&f, &items, &p, &mut st, T0 + 3600, "2026-11-12", &no_gh, false);
-        let acts: Vec<&str> = d.iter().map(|x| x.action).collect();
+        let acts: Vec<&str> = d.iter().map(|x| x.action.as_str()).collect();
         assert_eq!(acts, vec!["removed"], "{d:?}");
         assert!(!items[0].worktree.exists() && items[1].worktree.is_dir());
         assert_eq!(st.candidates.len(), 1);
@@ -2055,7 +2121,11 @@ mod tests {
                 (Some(pl), dec, log.into_inner())
             }
             Some(pl) => {
-                let dec = apply_plan(pl, items, p, &d);
+                let mut dec = Vec::new();
+                apply_plan(pl, items, p, &d, || false, |decision| {
+                    dec.push(decision);
+                    Ok(())
+                }).unwrap();
                 (None, dec, log.into_inner())
             }
         }
@@ -2086,6 +2156,29 @@ mod tests {
         assert!(it.worktree.is_dir() && fresh.worktree.is_dir());
         let key = format!("branch.{}.setu-pushed", "feat/pr");
         assert!(git_cfg(&f.repo, &key).is_none(), "a plan wrote git config");
+    }
+
+    #[test]
+    fn approved_apply_stops_between_entries_after_a_cancellation_request() {
+        let entries = ["app/first", "app/second"].into_iter().map(|run| PlanEntry {
+            run: run.into(), head: "head".into(), last_event: T0, reason: "planned".into(),
+        }).collect();
+        let plan = Plan { id: "test".into(), created: T0, entries };
+        let cancelled = std::cell::Cell::new(false);
+        let deps = Deps {
+            now: T0, claim: &|_| None, day: "d".into(), gh: &no_gh, audit: &|_, _, _| {},
+            remove: &|_| panic!("an unregistered worktree cannot be removed"), save: &|_| Ok(()),
+            dry_run: false, fetches: Default::default(),
+        };
+        let mut decisions = Vec::new();
+        apply_plan(&plan, &[], &policy(), &deps, || cancelled.get(), |decision| {
+            decisions.push(decision);
+            cancelled.set(true);
+            Ok(())
+        }).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].run, "app/first");
+        assert_eq!(decisions[0].action, "kept");
     }
 
     #[test]

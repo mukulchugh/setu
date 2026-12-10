@@ -2,8 +2,9 @@
 
 use crate::api;
 use crate::paths;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 const USAGE: &str = "\
 setu: run every worktree's app and workers at its own local URL
@@ -22,7 +23,7 @@ setu: run every worktree's app and workers at its own local URL
   setu ls [--json]                list runs with URL, status and RAM
   setu logs [run] [proc] [-f]     show or follow logs
   setu pin|unpin [run]            keep a run up, or let idle stop it again
-  setu disk [--deps] [--worktrees] [--json]
+  setu disk [--deps] [--worktrees] [--outside <dir>] [--json]
                                      what each worktree's declared items really cost; --worktrees adds each worktree's own files
   setu heavy -- <command...>      run a memory-heavy job (type check, test gate, install, build) in a
                                   machine-wide slot: at most [heavy] slots at once; a second job waits
@@ -70,6 +71,8 @@ setu: run every worktree's app and workers at its own local URL
   setu autoremove --plan          list every worktree that is safe to remove now and save it as a plan (removes nothing)
   setu autoremove --apply <id>    remove exactly that plan's worktrees, re-checking each first (works with auto-removal off)
   setu autoremove --show          print the stored plan
+  setu autoremove --status [id]   show live progress or the saved result of an apply
+  setu autoremove --cancel <id>   stop an apply at the next safe boundary
   setu history [run] [--kind env|worktree|disk|autoremove] [--limit N] [--json]
                                      recent audit events, newest first (names only, never values)
   setu start [run] <proc> [--as name]
@@ -310,7 +313,8 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
                 println!("no stored plan; make one with `setu autoremove --plan`");
                 return Ok(());
             }
-            let left = (plan["created"].as_u64().unwrap_or(0) + 86_400).saturating_sub(crate::disk::now_secs());
+            let expires = plan["expires"].as_u64().unwrap_or_else(|| plan["created"].as_u64().unwrap_or(0) + 86_400);
+            let left = expires.saturating_sub(crate::disk::now_secs());
             for e in plan["entries"].as_array().cloned().unwrap_or_default() {
                 println!("  {:<44} {}", e["run"].as_str().unwrap_or("?"), e["reason"].as_str().unwrap_or(""));
             }
@@ -359,14 +363,56 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
             println!("Each is re-checked first; one that changed or was used since is kept. Branches are kept and ignored files archived (`setu restore <run>`).");
             Ok(())
         }
+        Some("autoremove") if args.iter().any(|a| a == "--status") => {
+            let pos = args.iter().position(|a| a == "--status").ok_or_else(|| anyhow!("missing --status"))?;
+            let id = args.get(pos + 1).filter(|a| !a.starts_with('-'));
+            let out = api::call(json!({ "cmd": "autoremove.status", "id": id })).await?;
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if out.is_null() {
+                println!("no recorded apply for {}", id.map_or("the latest plan", String::as_str));
+            } else {
+                print_apply_result(&out);
+            }
+            Ok(())
+        }
+        Some("autoremove") if args.iter().any(|a| a == "--cancel") => {
+            let pos = args.iter().position(|a| a == "--cancel").ok_or_else(|| anyhow!("missing --cancel"))?;
+            let id = args.get(pos + 1).filter(|a| !a.starts_with('-')).ok_or_else(|| anyhow!("usage: setu autoremove --cancel <id>"))?;
+            api::call(json!({ "cmd": "autoremove.cancel", "id": id })).await?;
+            println!("plan {id}: cancellation requested; a removal already in progress can finish");
+            Ok(())
+        }
         Some("autoremove") if args.iter().any(|a| a == "--apply") => {
             let pos = args.iter().position(|a| a == "--apply").unwrap_or(0);
             let id = args.get(pos + 1).filter(|a| !a.starts_with('-')).ok_or_else(|| anyhow!("usage: setu autoremove --apply <id>  (the id `setu autoremove --plan` printed)"))?;
-            let out = api::call(json!({ "cmd": "autoremove.apply", "id": id })).await?;
-            for d in out["decisions"].as_array().cloned().unwrap_or_default() {
-                println!("{:<44} {:<14} {}", d["run"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"), d["reason"].as_str().unwrap_or(""));
-            }
-            println!("plan {}: removed {}", out["plan"].as_str().unwrap_or("?"), out["removed"]);
+            eprintln!("requesting apply for plan {id}; Ctrl-C detaches. Check `setu autoremove --status {id}` or cancel with `--cancel {id}`.");
+            let apply = api::call(json!({ "cmd": "autoremove.apply", "id": id }));
+            tokio::pin!(apply);
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut shown = None;
+            let out = loop {
+                tokio::select! {
+                    result = &mut apply => break result?,
+                    _ = tick.tick() => {
+                        let poll = api::call(json!({ "cmd": "autoremove.status", "id": id }));
+                        if let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_secs(1), poll).await {
+                            if let Some(entries) = status["decisions"].as_array() {
+                                if shown != Some(entries.len()) && status["state"] == "running" {
+                                    let start = shown.unwrap_or(0);
+                                    if shown.is_none() { eprintln!("plan {id}: {} worktrees to re-check", status["total"]); }
+                                    for (i, entry) in entries.iter().enumerate().skip(start) {
+                                        eprintln!("plan {id}: {}/{} {} {}", i + 1, status["total"],
+                                            entry["run"].as_str().unwrap_or("?"), entry["action"].as_str().unwrap_or("?"));
+                                    }
+                                    shown = Some(entries.len());
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            print_apply_result(&out);
             Ok(())
         }
         Some("autoremove") => {
@@ -773,6 +819,22 @@ fn read_hidden(prompt: &str) -> Result<String> {
     Ok(value)
 }
 
+fn print_apply_result(out: &Value) {
+    let decisions = out["decisions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    for d in decisions {
+        println!("{:<44} {:<14} {}", d["run"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"), d["reason"].as_str().unwrap_or(""));
+    }
+    let removed = decisions.iter().filter(|d| d["action"] == "removed").count();
+    println!("plan {}: {}, {}/{} checked, {removed} removed", out["plan"].as_str().unwrap_or("?"),
+        out["state"].as_str().unwrap_or("finished"), decisions.len(), out["total"].as_u64().unwrap_or(decisions.len() as u64));
+    for (key, label) in [("state_volume_free", "observed free-space change on the Setu state volume"), ("archive_bytes", "restore archive change")] {
+        if let (Some(before), Some(after)) = (out["before"][key].as_u64(), out["after"][key].as_u64()) {
+            let sign = if after < before { "-" } else { "+" };
+            println!("{label}: {sign}{}", crate::disk::human_bytes(after.abs_diff(before)));
+        }
+    }
+}
+
 async fn disk(args: &[String]) -> Result<()> {
     use crate::disk::{human_bytes, human_secs};
     let flag = |f: &str| args.iter().any(|a| a == f);
@@ -810,6 +872,9 @@ async fn disk(args: &[String]) -> Result<()> {
     if args.first().map(String::as_str) == Some("clean") {
         let apply = flag("--apply");
         let out = api::call(json!({ "cmd": "disk.clean", "apply": apply, "include_unmanaged": flag("--include-unmanaged"), "purge": flag("--now"), "deps": flag("--deps") })).await?;
+        for error in out["inventory_errors"].as_array().into_iter().flatten() {
+            eprintln!("{}: Git inventory unavailable: {}", error["project"], error["error"]);
+        }
         let items = out["items"].as_array().cloned().unwrap_or_default();
         let blocked = out["blocked"].as_array().cloned().unwrap_or_default();
         for item in &blocked {
@@ -832,11 +897,29 @@ async fn disk(args: &[String]) -> Result<()> {
         if apply {
             println!("volume free space changed by {}", human_bytes(out["freed_bytes"].as_i64().unwrap_or(0).max(0) as u64));
         } else {
-            println!("about {} would be freed. Run `setu disk clean --apply` to do it.", human_bytes(est));
+            let flags: String = ["--include-unmanaged", "--now", "--deps"].into_iter()
+                .filter(|option| flag(option)).map(|option| format!(" {option}")).collect();
+            println!("about {} would be freed. Run `setu disk clean{flags} --apply` to do it.", human_bytes(est));
         }
         return Ok(());
     }
-    let out = api::call(json!({ "cmd": "disk.report", "deps": flag("--deps"), "worktrees": flag("--worktrees") })).await?;
+    let outside: Vec<PathBuf> = args.iter().enumerate().filter(|(_, arg)| *arg == "--outside")
+        .map(|(i, _)| args.get(i + 1).filter(|p| !p.starts_with("--")).map(PathBuf::from)
+            .ok_or_else(|| anyhow!("--outside needs a directory")))
+        .collect::<Result<_>>()?;
+    let mut out = api::call(json!({ "cmd": "disk.report", "deps": flag("--deps"), "worktrees": flag("--worktrees") })).await?;
+    if !outside.is_empty() {
+        out["outside"] = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let mut measured = Vec::new();
+            for root in outside {
+                let path = root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
+                if !path.is_dir() { bail!("{} is not a directory", path.display()); }
+                let size = crate::disk_measure::measure(&path);
+                measured.push(json!({ "path": path, "size": size }));
+            }
+            Ok(json!(measured))
+        }).await??;
+    }
     if flag("--json") {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -895,6 +978,25 @@ async fn disk(args: &[String]) -> Result<()> {
     );
     if let Some((sum, n)) = own {
         println!("worktrees' own files (outside declared items): {} across {n} worktrees", human_bytes(sum));
+    }
+    let coverage = &out["coverage"];
+    if let Some(git) = coverage["git_worktrees"].as_u64() {
+        println!("inventory: {git} Git worktrees, {} Setu registrations", coverage["registered"]);
+        for (key, label) in [("unmanaged", "unregistered Git worktree"), ("missing", "missing registered path"), ("unlisted", "registered path absent from Git inventory")] {
+            for entry in coverage[key].as_array().into_iter().flatten() {
+                println!("  {label}: {}  {}", entry["run"].as_str().unwrap_or("?"), entry["path"].as_str().unwrap_or("?"));
+            }
+        }
+        for error in coverage["errors"].as_array().into_iter().flatten() {
+            eprintln!("  {}: Git inventory unavailable: {}", error["project"], error["error"]);
+        }
+    }
+    if let Some(archive) = out["archives"]["path"].as_str() {
+        println!("restore archives: {} of their own data at {archive}", human_bytes(out["archives"]["size"]["private"].as_u64().unwrap_or(0)));
+    }
+    for dir in out["outside"].as_array().into_iter().flatten() {
+        println!("additional directory {}: {} of its own data, {} read errors",
+            dir["path"].as_str().unwrap_or("?"), human_bytes(dir["size"]["private"].as_u64().unwrap_or(0)), dir["size"]["errors"]);
     }
     Ok(())
 }

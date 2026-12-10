@@ -95,7 +95,7 @@ impl Daemon {
             let cfg = me.fresh_config(&p2)?;
             let mut leases = me.lock().state.leases.clone();
             let spec = build_spec(&cfg, &w2, &r2, &mut leases)?;
-            let need = deps::plan(&cfg, &w2);
+            let need = deps::retry_plan(&cfg, &w2);
             Ok((cfg, spec, need))
         })
         .await?;
@@ -107,12 +107,13 @@ impl Daemon {
                     let n = steps.len();
                     self.run_auto_install(&k, &spec, steps).await.map(|_| n)
                 }
-                deps::Need::Nothing => {
+                deps::Need::Nothing if !cfg.setup_steps.is_empty() => {
                     let log = paths::logs_dir().join(&spec.id.project).join(&spec.id.run).join("setup.log");
                     let (steps, w) = (cfg.setup_steps.clone(), spec.worktree.clone());
                     let env = spec.env.clone();
                     tokio::task::spawn_blocking(move || worktree::run_steps(&steps, &w, &env, &log).map(|r| r.len())).await?
                 }
+                deps::Need::Nothing => Err(anyhow!("{k} has no configured setup steps to retry")),
             },
         };
         match res {

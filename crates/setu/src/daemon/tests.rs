@@ -417,6 +417,10 @@ async fn disk_clean_rereads_status_and_claims_right_before_each_deletion() {
     std::fs::write(o.path.join(".next/blob"), vec![1u8; 2048]).unwrap();
     let mut cfg = f.cfg.clone();
     cfg.disk_items = vec![DiskItem { name: "next".into(), kind: DiskKind::Cache, paths: vec![".next".into()], clean_after: Some(Duration::from_secs(1)), install: None, next_to: vec![], contains: vec![] }];
+    std::fs::create_dir_all(paths::projects_dir()).unwrap();
+    let project_path = paths::projects_dir().join("app.toml");
+    let base = format!("project = \"app\"\nrepo = '{}'\ndomain = \"app.local\"\npreset = []\n", cfg.repo.display());
+    std::fs::write(&project_path, format!("{base}\n[[disk.item]]\nname = \"next\"\nkind = \"cache\"\npaths = [\".next\"]\nclean_after = \"1s\"\n")).unwrap();
     let spec = RunSpec {
         id: RunId { project: "app".into(), run: "feat-dc".into() },
         worktree: o.path.clone(),
@@ -437,6 +441,16 @@ async fn disk_clean_rereads_status_and_claims_right_before_each_deletion() {
     let db = Arc::new(Db::open(&sb.dir.join("clean.db")).unwrap());
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let d = Daemon::with_parts(vec![cfg], st, db.clone(), tx);
+    {
+        let mut inner = d.lock();
+        let mut missing = inner.state.runs["app/feat-dc"].clone();
+        missing.spec.id.run = "missing".into();
+        missing.spec.worktree = sb.dir.join("missing");
+        inner.state.runs.insert("app/missing".into(), missing);
+    }
+    let report = d.disk_report(false, false).await.unwrap();
+    assert_eq!(report["coverage"]["missing"][0]["run"], "app/missing");
+    assert!(report["coverage"]["unmanaged"].as_array().unwrap().iter().any(|wt| wt["run"] == "main"), "{report}");
     // a writer takes the claim after the sweep has already decided
     let db2 = db.clone();
     *d.clean_hook.lock().unwrap() = Some(Box::new(move || {
@@ -450,6 +464,16 @@ async fn disk_clean_rereads_status_and_claims_right_before_each_deletion() {
     *d.clean_hook.lock().unwrap() = None;
     d.disk_clean(true, false, false, false).await.unwrap();
     assert!(!o.path.join(".next").exists());
+    // Removing a cache declaration takes effect without a daemon restart or an intervening
+    // command that refreshes the daemon's cached project configuration.
+    std::fs::create_dir_all(o.path.join(".next")).unwrap();
+    std::fs::write(o.path.join(".next/history.db"), b"saved history").unwrap();
+    *d.clean_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(&project_path, &base).unwrap();
+    }));
+    let out = d.disk_clean(true, false, true, false).await.unwrap();
+    assert!(o.path.join(".next/history.db").is_file());
+    assert!(out["items"].as_array().unwrap().iter().any(|i| i["error"].as_str().is_some_and(|e| e.contains("not a declared item"))), "{out}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -807,7 +831,7 @@ async fn a_failed_install_is_setup_failed_with_the_log_tail_and_retry_setup_fini
     bun_worktree(&f.wt, true);
     let flag = f._sb.dir.join("fail-flag");
     std::fs::write(&flag, "x").unwrap();
-    let bun = fake_bun(&f._sb.dir, &format!("if [ -f '{}' ]; then echo 'error: registry unreachable (boom)'; exit 1; fi\nmkdir -p node_modules/dep", flag.display()));
+    let bun = fake_bun(&f._sb.dir, &format!("if [ -f '{}' ]; then mkdir -p node_modules/partial; echo 'error: registry unreachable (boom)'; exit 1; fi\nmkdir -p node_modules/dep", flag.display()));
     let e = f.d.start(&f.k).await.unwrap_err();
     assert!(format!("{e:#}").contains("retry-setup"), "{e:#}");
     let rec = f.d.lock().state.runs[&f.k].clone();
@@ -824,6 +848,30 @@ async fn a_failed_install_is_setup_failed_with_the_log_tail_and_retry_setup_fini
     f.d.start(&f.k).await.unwrap();
     assert_eq!(std::fs::read_to_string(&bun.log).unwrap().lines().count(), 3, "fail, fail, then one good install; the start after retry installs nothing");
     f.d.stop(&f.k, RunStatus::Stopped).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn down_during_dependency_install_prevents_the_run_from_starting() {
+    let f = fixture(&[("w".to_string(), "exec sleep 300850".to_string())], BUN_EXTRA);
+    bun_worktree(&f.wt, true);
+    let release = f._sb.dir.join("release-install");
+    let install_started = f._sb.dir.join("install-started");
+    let _bun = fake_bun(&f._sb.dir, &format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; mkdir -p node_modules/dep",
+        install_started.display(), release.display(),
+    ));
+    let (d, k) = (f.d.clone(), f.k.clone());
+    let start = tokio::spawn(async move { d.start(&k).await });
+    let began = tokio::time::timeout(Duration::from_secs(5), async {
+        while !install_started.exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    }).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(2), f.d.stop(&f.k, RunStatus::Stopped)).await;
+    std::fs::write(release, "").unwrap();
+    began.expect("the fixture installer started");
+    stopped.unwrap().unwrap();
+    assert!(start.await.unwrap().is_err());
+    assert_eq!(status(&f), RunStatus::Stopped);
+    assert!(f.d.lock().state.runs[&f.k].procs.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -918,8 +966,9 @@ async fn b10_a_new_run_cannot_start_until_setup_succeeds_and_setup_can_be_retrie
     let host = d.lock().state.runs[&k].spec.host.clone();
     assert!(matches!(d.lookup(&host), Lookup::Preparing { .. }));
     assert!(d.request_start(&RunId { project: "app".into(), run: "feat-b10".into() }).is_err());
-    // down must not unlock it either
-    d.stop(&k, RunStatus::Stopped).await.unwrap();
+    // Initial worktree setup can't be cancelled by down. Report that without unlocking it.
+    let e = d.stop(&k, RunStatus::Stopped).await.unwrap_err();
+    assert!(e.to_string().contains("cannot be stopped yet"), "{e:#}");
     assert_eq!(d.lock().state.runs[&k].status, RunStatus::Preparing);
     // setup fails: the run stays registered, setup-failed, and cannot start
     std::fs::write(&fail, "x").unwrap();
@@ -1775,15 +1824,17 @@ async fn only_the_user_applies_a_plan_and_only_the_current_fresh_one() {
     let e = f.d.autoremove_apply("ffffff").await.unwrap_err();
     assert!(format!("{e:#}").contains("is not the current plan"), "{e:#}");
     assert!(autoremove::load_plan(&f.d.db).unwrap().is_some());
-    // The right id consumes it: a second apply finds nothing.
+    // The right id consumes it, and the completed result remains available.
     let out = f.d.autoremove_apply("a1b2c3").await.unwrap();
     assert_eq!(out["removed"], 0);
+    assert_eq!(f.d.autoremove_status(None).unwrap()["state"], "completed");
+    assert_eq!(f.d.autoremove_status(Some("a1b2c3")).unwrap()["total"], 0);
     assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());
-    assert!(format!("{:#}", f.d.autoremove_apply("a1b2c3").await.unwrap_err()).contains("no plan to apply"));
+    assert!(format!("{:#}", f.d.autoremove_apply("a1b2c3").await.unwrap_err()).contains("already accepted"));
     // A plan older than a day is refused and dropped.
     let old = autoremove::Plan { id: "0ld000".into(), created: now - crate::settings::removal_plan_keep_secs() - 60, entries: vec![] };
     autoremove::save_plan(&f.d.db, Some(&old)).unwrap();
-    assert!(format!("{:#}", f.d.autoremove_apply("0ld000").await.unwrap_err()).contains("older than a day"));
+    assert!(format!("{:#}", f.d.autoremove_apply("0ld000").await.unwrap_err()).contains("expired"));
     assert!(autoremove::load_plan(&f.d.db).unwrap().is_none());
 }
 
